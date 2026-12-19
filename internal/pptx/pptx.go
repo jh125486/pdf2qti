@@ -1767,9 +1767,10 @@ func codeRunXML(text string, bold bool) string {
 // its own bullet, with a leading two-space indent (preserved by distill.bulletLines) the only
 // signal a line is a sub-bullet rather than a top-level one.
 type bulletLine struct {
-	text  string
-	level int
-	num   int // > 0 for a numbered-list item ("3. text" in Slide.Content): its written number
+	text     string
+	level    int
+	numbered bool // a numbered-list item ("3. text" in Slide.Content)
+	num      int  // the item's written number when numbered (may be 0)
 }
 
 // reNumberedLine matches a numbered-list line ("1. text" / "1) text") with indentation already trimmed.
@@ -1781,18 +1782,18 @@ var reNumberedLine = regexp.MustCompile(`^(\d{1,3})[.)]\s+(\S.*)$`)
 // continues a sequence only across paragraphs with identical numbering properties.
 func paragraphPropsXML(bullets []bulletLine, i int) string {
 	b := bullets[i]
-	if b.num == 0 {
+	if !b.numbered {
 		if b.level >= 1 {
 			return `<a:pPr lvl="1"/>`
 		}
 		return ""
 	}
 	first := i
-	for first > 0 && bullets[first-1].num > 0 && bullets[first-1].level == b.level {
+	for first > 0 && bullets[first-1].numbered && bullets[first-1].level == b.level {
 		first--
 	}
 	startAt := ""
-	if n := bullets[first].num; n != 1 {
+	if n := bullets[first].num; n != 1 { // startAt="0" is valid OOXML, so 0 is preserved too
 		startAt = fmt.Sprintf(` startAt="%d"`, n)
 	}
 	marL, lvl := 457200, ""
@@ -1820,11 +1821,9 @@ func splitBullets(content string) []bulletLine {
 		}
 		bl := bulletLine{text: trimmed, level: level}
 		if m := reNumberedLine.FindStringSubmatch(trimmed); m != nil {
+			bl.numbered = true
 			bl.num, _ = strconv.Atoi(m[1])
 			bl.text = m[2]
-			if bl.num == 0 {
-				bl.num = 1 // "0." is a legal start but 0 is our "not numbered" marker
-			}
 		}
 		bullets = append(bullets, bl)
 	}

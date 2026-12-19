@@ -89,7 +89,12 @@ func TestSplitBullets_Table(t *testing.T) {
 		{
 			name:    "numbered items carry their number and lose the prefix",
 			content: "1. first\n2) second\n  3. sub",
-			want:    []bulletLine{{text: "first", level: 0, num: 1}, {text: "second", level: 0, num: 2}, {text: "sub", level: 1, num: 3}},
+			want:    []bulletLine{{text: "first", level: 0, numbered: true, num: 1}, {text: "second", level: 0, numbered: true, num: 2}, {text: "sub", level: 1, numbered: true, num: 3}},
+		},
+		{
+			name:    "a zero-numbered item stays numbered",
+			content: "0. zeroth",
+			want:    []bulletLine{{text: "zeroth", level: 0, numbered: true, num: 0}},
 		},
 		{
 			name:    "a number without a following space is plain text",
