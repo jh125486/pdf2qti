@@ -284,8 +284,11 @@ func ParseProtoDeck(markdown string) (title string, agenda []string, slides []Sl
 			continue
 		}
 
-		bullets := bulletLines(block)
-		slides = append(slides, Slide{Title: firstHeading(block), Content: strings.Join(bullets, "\n"), Tag: tag})
+		// Fenced code is lifted out before the heading/bullet scan: a "# comment" or "- x" line
+		// inside a fence is code, not a heading or bullet.
+		rest, code := extractCodeFences(block)
+		bullets := bulletLines(rest)
+		slides = append(slides, Slide{Title: firstHeading(rest), Content: strings.Join(bullets, "\n"), Code: code, Tag: tag})
 	}
 
 	if len(agenda) == 0 && len(slides) == 0 {
@@ -440,6 +443,48 @@ func parseDiagramBlock(block string, metaNum int) (*Diagram, error) {
 	}, nil
 }
 
+// extractCodeFences removes every top-level fenced code block (any info string, fence-length
+// tracked like splitProtoDeckBlocks) from block and returns the block without them plus their
+// contents joined by a blank line. Code lines are kept verbatim (indentation preserved); trailing
+// blank lines of each fence are dropped. A fence left open at the end of the block is treated as
+// running to the end of the block.
+func extractCodeFences(block string) (rest, code string) {
+	var (
+		restLines []string
+		codes     []string
+		cur       []string
+		fenceLen  int
+	)
+	for line := range strings.SplitSeq(block, "\n") {
+		m := reFenceLine.FindStringSubmatch(strings.TrimSpace(line))
+		switch {
+		case fenceLen == 0 && m != nil:
+			fenceLen = len(m[1])
+			cur = cur[:0]
+		case fenceLen != 0 && m != nil && strings.TrimSpace(m[2]) == "" && len(m[1]) >= fenceLen:
+			fenceLen = 0
+			codes = append(codes, strings.TrimRight(strings.Join(cur, "\n"), "\n \t"))
+		case fenceLen != 0:
+			cur = append(cur, strings.TrimRight(line, " \t"))
+		default:
+			restLines = append(restLines, line)
+		}
+	}
+	if fenceLen != 0 {
+		codes = append(codes, strings.TrimRight(strings.Join(cur, "\n"), "\n \t"))
+	}
+	nonEmpty := codes[:0]
+	for _, c := range codes {
+		if strings.TrimSpace(c) != "" {
+			nonEmpty = append(nonEmpty, c)
+		}
+	}
+	return strings.Join(restLines, "\n"), strings.Join(nonEmpty, "\n\n")
+}
+
+// reNumberedItem matches an ordered-list line ("1. text" or "1) text") after indentation is trimmed.
+var reNumberedItem = regexp.MustCompile(`^\d{1,3}[.)] +\S`)
+
 // firstHeading returns the text of the first "# " line in block, or "" if none.
 func firstHeading(block string) string {
 	for line := range strings.SplitSeq(block, "\n") {
@@ -451,7 +496,7 @@ func firstHeading(block string) string {
 	return ""
 }
 
-// bulletLines returns the text of every "- " line in block, in order, with the "- " marker
+// bulletLines returns the text of every "- " line (and every numbered "1. " line, prefix kept) in block, in order, with the "- " marker
 // stripped but a leading two-space indent preserved for a sub-bullet ("  - text") — the
 // convention writeBulletLine (outline.go) writes and pptx.splitBullets reads back on the other
 // end of Slide.Content, which stays a marker-free plain string (each line implicitly its own
@@ -463,7 +508,12 @@ func bulletLines(block string) []string {
 		trimmed := strings.TrimLeft(trimmedRight, " \t")
 		after, ok := strings.CutPrefix(trimmed, "- ")
 		if !ok {
-			continue
+			if !reNumberedItem.MatchString(trimmed) {
+				continue
+			}
+			// Numbered item: the "N. " prefix is kept in the text; pptx.splitBullets turns it
+			// into an auto-numbered paragraph.
+			after = trimmed
 		}
 		text := strings.TrimSpace(after)
 		if indent := len(trimmedRight) - len(trimmed); indent >= 2 {

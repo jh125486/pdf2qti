@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -1751,4 +1752,166 @@ func readZip(path string) (map[string][]byte, error) {
 		out[file.Name] = body
 	}
 	return out, nil
+}
+
+// renderRealTemplate renders dc against testdata/template.pptx (optionally patched by patch) and
+// returns the output archive's parts.
+func renderRealTemplate(t *testing.T, dc *distill.DistilledContext, patch func(map[string][]byte)) map[string][]byte {
+	t.Helper()
+	dir := t.TempDir()
+	templatePath := "testdata/template.pptx"
+	if patch != nil {
+		entries, err := readZip(templatePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		patch(entries)
+		templatePath = filepath.Join(dir, "template.pptx")
+		if err := writeZip(templatePath, entries); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outputPath := filepath.Join(dir, "out.pptx")
+	if _, err := pptx.Render(templatePath, dc, "Test University", nil, outputPath); err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	out, err := readZip(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func contextWithSlides(slides ...distill.Slide) *distill.DistilledContext {
+	return &distill.DistilledContext{
+		SourceID:   "src01",
+		ModuleName: "Module 3",
+		Agenda:     []string{"Topic A", "Topic B", "Topic C"},
+		Slides:     slides,
+	}
+}
+
+// TestRender_NoSharedNotesSlide: a template whose Content slide carries a notesSlide must not
+// have that one notesSlide part referenced by every cloned slide — PowerPoint flags the file as
+// corrupt and offers repair.
+func TestRender_NoSharedNotesSlide(t *testing.T) {
+	t.Parallel()
+
+	withNotes := func(entries map[string][]byte) {
+		const rels = "ppt/slides/_rels/slide3.xml.rels"
+		entries[rels] = bytes.Replace(entries[rels], []byte("</Relationships>"),
+			[]byte(`<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide3.xml"/></Relationships>`), 1)
+		entries["ppt/notesSlides/notesSlide3.xml"] = entries["ppt/notesSlides/notesSlide1.xml"]
+		entries["ppt/notesSlides/_rels/notesSlide3.xml.rels"] = bytes.ReplaceAll(entries["ppt/notesSlides/_rels/notesSlide1.xml.rels"], []byte("slide1.xml"), []byte("slide3.xml"))
+	}
+	dc := contextWithSlides(
+		distill.Slide{Title: "One", Content: "a", Tag: "ch1"},
+		distill.Slide{Title: "Two", Content: "b", Tag: "ch1"},
+		distill.Slide{Title: "Three", Content: "c", Tag: "ch1"},
+	)
+	out := renderRealTemplate(t, dc, withNotes)
+
+	refs := map[string][]string{}
+	for name, body := range out {
+		if !strings.HasPrefix(name, "ppt/slides/_rels/") {
+			continue
+		}
+		for _, m := range regexp.MustCompile(`Target="([^"]*notesSlides/[^"]+)"`).FindAllStringSubmatch(string(body), -1) {
+			refs[m[1]] = append(refs[m[1]], name)
+		}
+	}
+	for target, users := range refs {
+		if len(users) > 1 {
+			t.Errorf("notesSlide %q is shared by %v", target, users)
+		}
+	}
+}
+
+func TestRender_ContentKinds(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		slide     distill.Slide
+		wantAll   []string
+		wantNone  []string
+		wantExtOK bool // every <a:ext> in the slide has non-zero cx and cy
+	}{
+		{
+			name:     "numbered list renders as auto-numbered paragraphs",
+			slide:    distill.Slide{Title: "Steps", Content: "1. compile\n2. link\n3. run", Tag: "ch1"},
+			wantAll:  []string{`<a:buAutoNum type="arabicPeriod"/>`, "<a:t>compile</a:t>", "<a:t>link</a:t>", "<a:t>run</a:t>"},
+			wantNone: []string{"1. compile"},
+		},
+		{
+			name:    "numbered list not starting at 1 keeps its start",
+			slide:   distill.Slide{Title: "Steps", Content: "3. third\n4. fourth", Tag: "ch1"},
+			wantAll: []string{`<a:buAutoNum type="arabicPeriod" startAt="3"/>`},
+		},
+		{
+			name:     "bold markers mixed with inline code",
+			slide:    distill.Slide{Title: "T", Content: "**`Option`/`Result`:** values\n__Dunder__ text\n**bold** and `**not bold**`", Tag: "ch1"},
+			wantAll:  []string{`b="1"`, "<a:t>Option</a:t>", "<a:t>Dunder</a:t>", "<a:t>**not bold**</a:t>"},
+			wantNone: []string{"<a:t>__", "<a:t>**`", "`Option`"},
+		},
+		{
+			name:     "title inline code drops the backticks",
+			slide:    distill.Slide{Title: "The `malloc` family", Content: "x", Tag: "ch1"},
+			wantAll:  []string{"<a:t>The </a:t>", "<a:t>malloc</a:t>", "<a:t> family</a:t>"},
+			wantNone: []string{"`"},
+		},
+		{
+			name:    "code only slide",
+			slide:   distill.Slide{Title: "Code", Code: "#include <stdio.h>\n\nint main(void) {\n    puts(\"hi\");\n}", Tag: "ch1"},
+			wantAll: []string{`typeface="Consolas"`, "<a:t>#include &lt;stdio.h&gt;</a:t>", `<a:t>    puts("hi");</a:t>`, "F2F2F2"},
+		},
+		{
+			name:    "bullets plus code shrinks the placeholder with all four xfrm values",
+			slide:   distill.Slide{Title: "Both", Content: "intro line", Code: "int x = 1;\nint y = 2;", Tag: "ch1"},
+			wantAll: []string{`<a:off x="353171" y="1278968"/>`, "<a:t>intro line</a:t>", "<a:t>int x = 1;</a:t>", `typeface="Consolas"`},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			out := renderRealTemplate(t, contextWithSlides(tt.slide), nil)
+			xml := string(out["ppt/slides/slide3.xml"])
+			mustContainAll(t, "slide3.xml", xml, tt.wantAll...)
+			for _, bad := range tt.wantNone {
+				if strings.Contains(xml, bad) {
+					t.Errorf("slide3.xml unexpectedly contains %q:\n%s", bad, xml)
+				}
+			}
+			// The spTree group's own (0,0) extent is by design; every shape's must be non-zero.
+			shapes := regexp.MustCompile(`(?s)<p:grpSpPr>.*?</p:grpSpPr>`).ReplaceAllString(xml, "")
+			for _, m := range regexp.MustCompile(`<a:ext cx="(\d+)" cy="(\d+)"/>`).FindAllStringSubmatch(shapes, -1) {
+				if m[1] == "0" || m[2] == "0" {
+					t.Errorf("zero-sized shape extent %v in:\n%s", m[0], xml)
+				}
+			}
+		})
+	}
+}
+
+// TestRender_NoStoredEntriesWithDataDescriptor: archive/zip streams every entry with a data
+// descriptor, which is invalid for Stored entries (LibreOffice refuses to load the file); the
+// real template carries Stored entries whose method must not be carried over.
+func TestRender_NoStoredEntriesWithDataDescriptor(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	outputPath := filepath.Join(dir, "out.pptx")
+	if _, err := pptx.Render("testdata/template.pptx", sampleContext(), "Test University", nil, outputPath); err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	zr, err := zip.OpenReader(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if f.Method == zip.Store && f.Flags&0x8 != 0 {
+			t.Errorf("entry %q is Stored with a data descriptor", f.Name)
+		}
+	}
 }

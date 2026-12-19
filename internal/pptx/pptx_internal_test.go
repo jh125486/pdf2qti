@@ -4,6 +4,7 @@ package pptx
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -84,6 +85,16 @@ func TestSplitBullets_Table(t *testing.T) {
 			name:    "blank lines are skipped",
 			content: "First\n\n\nSecond",
 			want:    []bulletLine{{text: "First", level: 0}, {text: "Second", level: 0}},
+		},
+		{
+			name:    "numbered items carry their number and lose the prefix",
+			content: "1. first\n2) second\n  3. sub",
+			want:    []bulletLine{{text: "first", level: 0, num: 1}, {text: "second", level: 0, num: 2}, {text: "sub", level: 1, num: 3}},
+		},
+		{
+			name:    "a number without a following space is plain text",
+			content: "3.14 is pi",
+			want:    []bulletLine{{text: "3.14 is pi", level: 0}},
 		},
 		{
 			name:    "empty content",
@@ -235,6 +246,139 @@ func TestEnsureNormAutofit_Table(t *testing.T) {
 			t.Parallel()
 			if got := string(ensureNormAutofit([]byte(tt.block), tt.scale)); got != tt.want {
 				t.Fatalf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSplitBoldSegments_Table(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   string
+		want []boldSegment
+	}{
+		{name: "plain", in: "hello", want: []boldSegment{{text: "hello"}}},
+		{name: "star bold", in: "a **b** c", want: []boldSegment{{text: "a "}, {text: "b", bold: true}, {text: " c"}}},
+		{name: "underscore bold at start", in: "__Bold__ rest", want: []boldSegment{{text: "Bold", bold: true}, {text: " rest"}}},
+		{
+			name: "bold spanning inline code",
+			in:   "**`Option`/`Result`:** text",
+			want: []boldSegment{{text: "`Option`/`Result`:", bold: true}, {text: " text"}},
+		},
+		{name: "markers inside code are literal", in: "`**x**` and `__y__`", want: []boldSegment{{text: "`**x**` and `__y__`"}}},
+		{name: "intraword underscores are not bold", in: "call my__init__x now", want: []boldSegment{{text: "call my__init__x now"}}},
+		{name: "unmatched opener stays literal", in: "a **b", want: []boldSegment{{text: "a **b"}}},
+		{name: "empty pair is not bold", in: "a **** b", want: []boldSegment{{text: "a **** b"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := splitBoldSegments(tt.in); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunsXML_Table(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		in       string
+		wantAll  []string
+		wantNone []string
+	}{
+		{
+			name:     "bold wrapping code spans",
+			in:       "**`Option`/`Result`:** text",
+			wantAll:  []string{`<a:rPr lang="en-US" b="1" dirty="0"><a:latin typeface="Consolas"/>`, "<a:t>Option</a:t>", "<a:t>:</a:t>", "<a:t> text</a:t>"},
+			wantNone: []string{"**", "`"},
+		},
+		{name: "leading underscore bold", in: "__Note__: be careful", wantAll: []string{`b="1"`, "<a:t>Note</a:t>"}, wantNone: []string{"__"}},
+		{name: "bold with math inside", in: `**\(n\)-tuple**`, wantAll: []string{"<a:t>-tuple</a:t>"}, wantNone: []string{"**"}},
+		{name: "title-style inline code", in: "The `malloc` call", wantAll: []string{"<a:t>malloc</a:t>"}, wantNone: []string{"`"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := runsXML(tt.in, &mathWarnings{})
+			for _, w := range tt.wantAll {
+				if !strings.Contains(got, w) {
+					t.Errorf("missing %q in %s", w, got)
+				}
+			}
+			for _, w := range tt.wantNone {
+				if strings.Contains(got, w) {
+					t.Errorf("unexpected %q in %s", w, got)
+				}
+			}
+		})
+	}
+}
+
+func TestLayoutCodeSlide_Table(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("x", 120)
+	tests := []struct {
+		name        string
+		bullets     []bulletLine
+		code        string
+		wantMinFont int
+		wantMaxFont int
+	}{
+		{name: "short snippet gets the max font", code: "int x;", wantMinFont: 20, wantMaxFont: 20},
+		{name: "wide line shrinks font to fit width", code: long, wantMinFont: 10, wantMaxFont: 13},
+		{name: "many lines shrink font to fit height", code: strings.Repeat("a\n", 29) + "a", wantMinFont: 10, wantMaxFont: 14},
+		{name: "never below the floor", code: strings.Repeat(long+"\n", 40), wantMinFont: 10, wantMaxFont: 10},
+		{name: "bullets share the area", bullets: []bulletLine{{text: "one"}, {text: "two"}}, code: "a\nb\nc", wantMinFont: 14, wantMaxFont: 20},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			geom := defaultBodyGeometry
+			l := layoutCodeSlide(tt.bullets, tt.code, geom)
+			if l.fontPt < tt.wantMinFont || l.fontPt > tt.wantMaxFont {
+				t.Errorf("fontPt=%d, want within [%d,%d]", l.fontPt, tt.wantMinFont, tt.wantMaxFont)
+			}
+			if l.codeH <= 0 || l.codeY < geom.offYEMU {
+				t.Errorf("bad code box: %+v", l)
+			}
+			if len(tt.bullets) > 0 {
+				if l.bulletsH <= 0 || l.bulletsH+l.codeH+codeBoxGapEMU > geom.heightEMU {
+					t.Errorf("bullets (%d) and code (%d) don't fit in %d", l.bulletsH, l.codeH, geom.heightEMU)
+				}
+			}
+		})
+	}
+}
+
+func TestSetPlaceholderXfrm_Table(t *testing.T) {
+	t.Parallel()
+
+	const frame = `<p:sld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>%s<p:txBody/></p:sp></p:spTree></p:sld>`
+	const want = `<a:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></a:xfrm>`
+	tests := []struct {
+		name  string
+		spPr  string
+		wantS string
+	}{
+		{name: "empty self-closing spPr", spPr: `<p:spPr/>`, wantS: `<p:spPr>` + want + `</p:spPr>`},
+		{name: "spPr with existing xfrm", spPr: `<p:spPr><a:xfrm><a:off x="9" y="9"/><a:ext cx="9" cy="9"/></a:xfrm></p:spPr>`, wantS: `<p:spPr>` + want + `</p:spPr>`},
+		{name: "spPr without xfrm", spPr: `<p:spPr><a:prstGeom prst="rect"/></p:spPr>`, wantS: `<p:spPr>` + want + `<a:prstGeom prst="rect"/></p:spPr>`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := setPlaceholderXfrm([]byte(strings.Replace(frame, "%s", tt.spPr, 1)), "body", 1, 2, 3, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(got), tt.wantS) {
+				t.Fatalf("got %s, want it to contain %s", got, tt.wantS)
 			}
 		})
 	}

@@ -351,6 +351,10 @@ Rules:
 - `<tag>` is the source/chapter ID; consecutive slides with the same tag share a PPTX section
 - Bullets use `- text`; indented `  - text` sub-bullets render one level deep. Deeper indentation
   is not preserved as additional nesting.
+- Numbered items (`1. text`) render as auto-numbered paragraphs. A fenced code block (any language
+  other than `mermaid`) renders in a monospace box beneath the bullets, indentation preserved, with the
+  font auto-sized (10-20pt) so it fits the body area. `**bold**` and `__bold__` work, including around
+  `` `inline code` ``.
 - Inline math uses `\(...\)` or `\[...\]`
 - Inline code uses single backticks
 - Hand-authored diagram slides use exactly one Mermaid fenced block, one `<!-- alt: ... -->` line, and one `> caption` line, with no bullets

@@ -745,7 +745,7 @@ func TestParseProtoDeck_NestedFenceExampleDoesNotSwallowTheNextSlide(t *testing.
 		t.Fatalf("parse: %v", err)
 	}
 	want := []distill.Slide{
-		{Title: "Documenting Mermaid", Content: "A mermaid fence starts with:", Tag: "ch01"},
+		{Title: "Documenting Mermaid", Content: "A mermaid fence starts with:", Code: "```mermaid", Tag: "ch01"},
 		{Title: "Next Slide", Content: "another bullet", Tag: "ch01"},
 	}
 	if !reflect.DeepEqual(slides, want) {
@@ -808,6 +808,60 @@ func TestAutoSlideRange(t *testing.T) {
 			}
 			if gotMin > gotMax {
 				t.Fatalf("AutoSlideRange() min %d > max %d", gotMin, gotMax)
+			}
+		})
+	}
+}
+
+func TestParseProtoDeck_FencedCodeAndNumberedLists(t *testing.T) {
+	t.Parallel()
+
+	const head = "# Deck\n\n---\n\n<!-- meta: 1 agenda -->\n# Agenda\n\n- a\n\n---\n\n<!-- meta: 2 ch01 -->\n"
+	tests := []struct {
+		name string
+		body string
+		want distill.Slide
+	}{
+		{
+			name: "code only",
+			body: "# Hello\n\n```c\n#include <stdio.h>\n\nint main(void) {\n    return 0;\n}\n```\n",
+			want: distill.Slide{Title: "Hello", Code: "#include <stdio.h>\n\nint main(void) {\n    return 0;\n}", Tag: "ch01"},
+		},
+		{
+			name: "bullets then code; code lines are not headings or bullets",
+			body: "# Hello\n\n- first\n\n```sh\n# a comment\n- not a bullet\n```\n\n- second\n",
+			want: distill.Slide{Title: "Hello", Content: "first\nsecond", Code: "# a comment\n- not a bullet", Tag: "ch01"},
+		},
+		{
+			name: "two fences are joined by a blank line",
+			body: "# Hello\n```c\nint a;\n```\n```c\nint b;\n```\n",
+			want: distill.Slide{Title: "Hello", Code: "int a;\n\nint b;", Tag: "ch01"},
+		},
+		{
+			name: "nested longer fence keeps inner fence as code",
+			body: "# Hello\n````md\n```c\nint a;\n```\n````\n",
+			want: distill.Slide{Title: "Hello", Code: "```c\nint a;\n```", Tag: "ch01"},
+		},
+		{
+			name: "numbered list items keep their prefix",
+			body: "# Steps\n\n1. compile\n2. link\n  3) sub step\n- plain\n",
+			want: distill.Slide{Title: "Steps", Content: "1. compile\n2. link\n  3) sub step\nplain", Tag: "ch01"},
+		},
+		{
+			name: "title with inline code keeps its backticks in the parsed title",
+			body: "# The `malloc` family\n\n- x\n",
+			want: distill.Slide{Title: "The `malloc` family", Content: "x", Tag: "ch01"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, _, slides, err := distill.ParseProtoDeck(head + tt.body)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(slides) != 1 || slides[0] != tt.want {
+				t.Fatalf("got %+v, want %+v", slides, tt.want)
 			}
 		})
 	}

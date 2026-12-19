@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jh125486/pdf2qti/internal/distill"
 )
@@ -205,6 +207,11 @@ func readParts(reader *zip.Reader) (parts map[string][]byte, headers map[string]
 func writeEntry(writer *zip.Writer, name string, data []byte, header *zip.FileHeader, tmplData map[string]any) error {
 	hdr := *header
 	hdr.Name = name
+	// archive/zip always streams entries with a data descriptor (flag bit 3), which is not valid
+	// for Stored entries — LibreOffice refuses to open the file — and template flag bits such as
+	// the compression-option bits are meaningless for the entry as rewritten. Always Deflate.
+	hdr.Method = zip.Deflate
+	hdr.Flags = 0
 	entryWriter, err := writer.CreateHeader(&hdr)
 	if err != nil {
 		return fmt.Errorf("create output entry %q: %w", name, err)
@@ -524,13 +531,46 @@ func fillContentSlideBody(prototypeXML []byte, slide distill.Slide, index int, g
 		return nil, fmt.Errorf("set title for slide %d: %w", index+1, err)
 	}
 	bullets := splitBullets(slide.Content)
+	hasCode := strings.TrimSpace(slide.Code) != ""
+	if hasCode && !geomOK {
+		geom, geomOK = defaultBodyGeometry, true
+	}
 	var scale *autofitScale
-	if geomOK {
+	var layout codeLayout
+	if hasCode {
+		layout = layoutCodeSlide(bullets, slide.Code, geom)
+		if len(bullets) > 0 {
+			scale = estimateAutofitScale(bullets, bodyGeometry{
+				widthEMU: geom.widthEMU, heightEMU: layout.bulletsH,
+				fontSizeHundredths: geom.fontSizeHundredths, lineSpacePermille: geom.lineSpacePermille,
+			})
+		}
+	} else if geomOK {
 		scale = estimateAutofitScale(bullets, geom)
 	}
-	body, err = setPlaceholderBullets(body, "body", bullets, scale, warnings)
-	if err != nil {
-		return nil, fmt.Errorf("set content for slide %d: %w", index+1, err)
+	switch {
+	case hasCode && len(bullets) == 0:
+		// Nothing to put in the body placeholder: drop it so an empty prompt box doesn't sit
+		// underneath the code box.
+		if body, err = removePlaceholder(body, "body"); err != nil {
+			return nil, fmt.Errorf("set content for slide %d: %w", index+1, err)
+		}
+	default:
+		body, err = setPlaceholderBullets(body, "body", bullets, scale, warnings)
+		if err != nil {
+			return nil, fmt.Errorf("set content for slide %d: %w", index+1, err)
+		}
+		if hasCode {
+			body, err = setPlaceholderXfrm(body, "body", geom.offXEMU, geom.offYEMU, geom.widthEMU, layout.bulletsH)
+			if err != nil {
+				return nil, fmt.Errorf("set content for slide %d: %w", index+1, err)
+			}
+		}
+	}
+	if hasCode {
+		if body, err = appendCodeBox(body, layout, geom); err != nil {
+			return nil, fmt.Errorf("add code to slide %d: %w", index+1, err)
+		}
 	}
 	return body, nil
 }
@@ -565,7 +605,7 @@ func newDeckSlideKind(parts map[string][]byte, proto string, isDiagramKind bool)
 	if proto == "" {
 		return k
 	}
-	k.origRels = append([]byte(nil), parts[relsPartFor(proto)]...)
+	k.origRels = stripNotesSlideRels(parts[relsPartFor(proto)])
 	k.pristine = append([]byte(nil), parts[proto]...)
 	layoutPart, ok := slideLayoutPart(parts, proto)
 	if !ok {
@@ -579,6 +619,17 @@ func newDeckSlideKind(parts map[string][]byte, proto string, isDiagramKind bool)
 	}
 	k.contentGeom, k.contentGeomOK = contentBodyGeometry(parts[layoutPart])
 	return k
+}
+
+// reNotesSlideRel matches a relationship element pointing at a notesSlide part.
+var reNotesSlideRel = regexp.MustCompile(`<Relationship\b[^>]*/notesSlide"[^>]*/>`)
+
+// stripNotesSlideRels returns a copy of rels without any notesSlide relationship. Clones start
+// from the prototype's original .rels; keeping its notesSlide relationship would point every
+// cloned slide at the one notesSlide part, which PowerPoint reports as a corrupt file (a notes
+// slide belongs to exactly one slide). A clone simply has no speaker notes.
+func stripNotesSlideRels(rels []byte) []byte {
+	return reNotesSlideRel.ReplaceAll(append([]byte(nil), rels...), nil)
 }
 
 // fillDeckSlide fills slidePart/relsPart (either a prototype being used in place, or a fresh clone
@@ -1197,6 +1248,8 @@ var rePrstTxWarp = regexp.MustCompile(`(?s)^<a:prstTxWarp\b(?:[^>]*/>|[^>]*>.*?<
 // unset and inherits) — everything estimateAutofitScale needs to guess how much a slide's actual
 // bullet text will need to shrink to fit.
 type bodyGeometry struct {
+	offXEMU            int // box origin; zero when the layout's xfrm has no <a:off>
+	offYEMU            int
 	widthEMU           int
 	heightEMU          int
 	fontSizeHundredths int // OOXML sz units: hundredths of a point (3600 = 36pt)
@@ -1205,6 +1258,7 @@ type bodyGeometry struct {
 
 var (
 	rePlaceholderExt = regexp.MustCompile(`<a:ext cx="(\d+)" cy="(\d+)"/>`)
+	rePlaceholderOff = regexp.MustCompile(`<a:off x="(-?\d+)" y="(-?\d+)"/>`)
 	reDefRPrSize     = regexp.MustCompile(`<a:defRPr sz="(\d+)"`)
 	reLineSpacePct   = regexp.MustCompile(`<a:lnSpc><a:spcPct val="(\d+)"/></a:lnSpc>`)
 )
@@ -1254,7 +1308,23 @@ func contentBodyGeometry(layoutXML []byte) (bodyGeometry, bool) {
 		}
 	}
 
-	return bodyGeometry{widthEMU, heightEMU, fontSizeHundredths, lineSpacePermille}, true
+	offX, offY := placeholderOffset(block)
+	return bodyGeometry{
+		offXEMU: offX, offYEMU: offY,
+		widthEMU: widthEMU, heightEMU: heightEMU,
+		fontSizeHundredths: fontSizeHundredths, lineSpacePermille: lineSpacePermille,
+	}, true
+}
+
+// placeholderOffset reads a shape's <a:off x y> (0, 0 if absent).
+func placeholderOffset(block []byte) (x, y int) {
+	m := rePlaceholderOff.FindSubmatch(block)
+	if m == nil {
+		return 0, 0
+	}
+	x, _ = strconv.Atoi(string(m[1]))
+	y, _ = strconv.Atoi(string(m[2]))
+	return x, y
 }
 
 // reMultiRowMathEnvs matches a LaTeX environment that renders as several stacked rows regardless
@@ -1284,6 +1354,33 @@ func countMathRows(text string) int {
 	return rows
 }
 
+const (
+	emuPerPoint        = 12700.0
+	avgCharWidthFactor = 0.5 // average glyph width as a fraction of font size
+	lineHeightFactor   = 1.2 // single-line-spacing factor for most sans-serif fonts
+)
+
+// bulletsHeightPt estimates the height in points bullets need when laid out in geom's box width
+// at the given font scale (1.0 = unshrunk): wrapped line count (floored by countMathRows) times
+// line height. It is the measurement estimateAutofitScale iterates on, exposed separately so the
+// code-slide layout can size the bullet placeholder to its content.
+func bulletsHeightPt(bullets []bulletLine, geom bodyGeometry, scale float64) float64 {
+	widthPt := float64(geom.widthEMU) / emuPerPoint
+	fs := float64(geom.fontSizeHundredths) / 100 * scale
+	lineSpaceFactor := float64(geom.lineSpacePermille) / 100000
+	charsPerLine := widthPt / (avgCharWidthFactor * fs)
+	lineHeight := fs * lineHeightFactor * lineSpaceFactor
+	var lines float64
+	for _, b := range bullets {
+		l := math.Ceil(float64(len([]rune(b.text))) / charsPerLine)
+		if rows := float64(countMathRows(b.text)); l < rows {
+			l = rows
+		}
+		lines += l
+	}
+	return lines * lineHeight
+}
+
 // estimateAutofitScale computes an explicit <a:normAutofit> fontScale/lnSpcReduction for bullets
 // laid out in geom's box — or nil if the content fits at 100% and no explicit scale is needed.
 //
@@ -1309,41 +1406,14 @@ func countMathRows(text string) int {
 // sub-bullets are a small minority of real content.
 func estimateAutofitScale(bullets []bulletLine, geom bodyGeometry) *autofitScale {
 	const (
-		emuPerPoint        = 12700.0
-		avgCharWidthFactor = 0.5  // average glyph width as a fraction of font size
-		lineHeightFactor   = 1.2  // single-line-spacing factor for most sans-serif fonts
-		minScale           = 0.25 // floor, matching PowerPoint's own effective autofit minimum
-		maxIterations      = 20
+		minScale      = 0.25 // floor, matching PowerPoint's own effective autofit minimum
+		maxIterations = 20
 	)
-	widthPt := float64(geom.widthEMU) / emuPerPoint
 	heightPt := float64(geom.heightEMU) / emuPerPoint
-	fontSizePt := float64(geom.fontSizeHundredths) / 100
-	lineSpaceFactor := float64(geom.lineSpacePermille) / 100000
-	if widthPt <= 0 || heightPt <= 0 || fontSizePt <= 0 {
+	if heightPt <= 0 || geom.widthEMU <= 0 || geom.fontSizeHundredths <= 0 {
 		return nil
 	}
-
-	charCounts := make([]int, len(bullets))
-	mathRows := make([]int, len(bullets))
-	for i, b := range bullets {
-		charCounts[i] = len([]rune(b.text))
-		mathRows[i] = countMathRows(b.text)
-	}
-
-	neededHeightAt := func(scale float64) float64 {
-		fs := fontSizePt * scale
-		charsPerLine := widthPt / (avgCharWidthFactor * fs)
-		lineHeight := fs * lineHeightFactor * lineSpaceFactor
-		var lines float64
-		for i, n := range charCounts {
-			l := math.Ceil(float64(n) / charsPerLine)
-			if l < float64(mathRows[i]) {
-				l = float64(mathRows[i])
-			}
-			lines += l
-		}
-		return lines * lineHeight
-	}
+	neededHeightAt := func(scale float64) float64 { return bulletsHeightPt(bullets, geom, scale) }
 
 	scale := 1.0
 	for range maxIterations {
@@ -1503,11 +1573,9 @@ func setPlaceholderBullets(slideXML []byte, phType string, bullets []bulletLine,
 	closePos := insertPos + closeRel
 
 	var paragraphs strings.Builder
-	for _, b := range bullets {
+	for i, b := range bullets {
 		paragraphs.WriteString(`<a:p>`)
-		if b.level >= 1 {
-			paragraphs.WriteString(`<a:pPr lvl="1"/>`)
-		}
+		paragraphs.WriteString(paragraphPropsXML(bullets, i))
 		paragraphs.WriteString(runsXML(b.text, warnings))
 		paragraphs.WriteString(`</a:p>`)
 	}
@@ -1527,36 +1595,21 @@ func setPlaceholderBullets(slideXML []byte, phType string, bullets []bulletLine,
 // reMathSpan matches "\(...\)" inline math and "\[...\]" display math spans.
 var reMathSpan = regexp.MustCompile(`\\\((.+?)\\\)|\\\[(.+?)\\\]`)
 
-// reBold matches "**bold**" markdown spans.
-var reBold = regexp.MustCompile(`\*\*(.+?)\*\*`)
-
 // reCodeSpan matches "`code`" inline markdown code spans.
 var reCodeSpan = regexp.MustCompile("`(.+?)`")
 
-// runsXML renders text as one or more <a:r>/math runs. Code spans are extracted first, ahead of
-// bold-splitting and math extraction (see boldAwareRunsXML), so a code span's content is always
-// rendered literally as a single monospace run — its markers ("**", "\(...\)") are never
-// reinterpreted as bold or math. This matches CommonMark's precedence rule that code spans bind
-// tighter than emphasis, and it's the right call for the actual use case: bullets use code spans
-// for git commands, YAML keys, and template strings like "${{ secrets.MY_SECRET }}", none of
-// which should have stray "**" or "\(...\)" inside them swept into markdown. The accepted
-// tradeoff is that a bold-wrapped code span like "**`git status`**" doesn't render bold — the
-// outer "**" markers end up as literal plain-text runs on either side of the code run, because
-// bold-splitting only ever sees the text around the extracted span, not through it. That case
-// hasn't shown up in practice (code spans mark up commands/config on their own, not emphasized
-// prose), so it's left unhandled rather than adding another layer of precedence-juggling for it.
+// runsXML renders text as one or more <a:r>/math runs. Bold markers ("**" and "__") are resolved
+// first, but never inside a code span, so a code span's content always renders literally as a
+// monospace run (its own "**"/"__" are not markers) while a bold span may freely contain code
+// spans ("**`Option`/`Result`:**" is one bold phrase with two code runs and a bold colon).
+// Within each bold/plain segment, code spans are then split out, and the remainder goes through
+// math extraction (see mathAwareRunsXML). Math itself is never rendered bold, even inside a bold
+// segment — an accepted tradeoff (forcing bold onto pandoc-generated OMML output isn't worth the
+// complexity for how rarely a bolded formula appears at all).
 func runsXML(text string, warnings *mathWarnings) string {
 	var b strings.Builder
-	last := 0
-	for _, loc := range reCodeSpan.FindAllStringSubmatchIndex(text, -1) {
-		if loc[0] > last {
-			b.WriteString(boldAwareRunsXML(text[last:loc[0]], warnings))
-		}
-		b.WriteString(codeRunXML(text[loc[2]:loc[3]]))
-		last = loc[1]
-	}
-	if last < len(text) {
-		b.WriteString(boldAwareRunsXML(text[last:], warnings))
+	for _, seg := range splitBoldSegments(text) {
+		b.WriteString(codeAwareRunsXML(seg.text, seg.bold, warnings))
 	}
 	if b.Len() == 0 {
 		b.WriteString(runXML(text, false))
@@ -1564,35 +1617,102 @@ func runsXML(text string, warnings *mathWarnings) string {
 	return b.String()
 }
 
-// boldAwareRunsXML renders text (assumed free of code-span backticks — runsXML extracts those
-// before calling this) as one or more <a:r>/math runs. Bold spans are split first, before math
-// extraction runs on each resulting segment — the reverse of this package's original order.
-// LLM output routinely bolds a phrase that also contains inline math ("**\(n\)-tuple**", not just
-// a formula bolded on its own), and extracting math spans across the whole string before bold-
-// splitting broke that case: whenever a bold span's opening and closing "**" landed on either side
-// of an embedded math span (as they do in "**\(n\)-tuple**" — the math span "\(n\)" sits between
-// them), the runs of plain text before and after the math span were rendered by two separate calls
-// that each saw only one of the two "**" markers, so neither ever matched as a complete bold span
-// — both leaked through as literal asterisks, and the plain-text portion of the bold phrase
-// ("-tuple") rendered unbolded. Splitting on bold first means each segment's math spans are found
-// within text that's already known to be entirely bold or entirely not, so a bold segment's own
-// plain-text portions render bold correctly regardless of where a math span inside it falls.
-// Math itself is still never rendered bold, even inside a bold segment — an accepted tradeoff
-// (forcing bold onto pandoc-generated OMML output isn't worth the complexity for how rarely a
-// bolded formula appears at all, and this matches the pre-existing behavior for a formula bolded
-// on its own).
-func boldAwareRunsXML(text string, warnings *mathWarnings) string {
+type boldSegment struct {
+	text string
+	bold bool
+}
+
+// isWordRune reports whether r is a letter, digit or underscore — the characters that make a "__"
+// part of an identifier ("__init__") rather than a bold marker.
+func isWordRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+// splitBoldSegments splits text into alternating plain and bold segments ("**x**" and "__x__"),
+// skipping marker-looking text inside code spans. An opener with no matching closer stays literal.
+// "__" additionally needs word boundaries (not preceded/followed by a word character on its
+// outer side, and not followed/preceded by whitespace on its inner side) so identifiers like
+// "__init__" and "snake__case" are left alone.
+func splitBoldSegments(text string) []boldSegment {
+	inCode := make([]bool, len(text))
+	for _, loc := range reCodeSpan.FindAllStringIndex(text, -1) {
+		for i := loc[0]; i < loc[1]; i++ {
+			inCode[i] = true
+		}
+	}
+	var segs []boldSegment
+	plainStart, i := 0, 0
+	for i < len(text) {
+		m := openingBoldMarker(text, i, inCode)
+		if m == "" {
+			i++
+			continue
+		}
+		closeAt := -1
+		for j := i + 2 + 1; j+2 <= len(text); j++ {
+			if isBoldMarker(text, j, m, false, inCode) {
+				closeAt = j
+				break
+			}
+		}
+		if closeAt == -1 {
+			i += 2
+			continue
+		}
+		if i > plainStart {
+			segs = append(segs, boldSegment{text: text[plainStart:i]})
+		}
+		segs = append(segs, boldSegment{text: text[i+2 : closeAt], bold: true})
+		i = closeAt + 2
+		plainStart = i
+	}
+	if plainStart < len(text) {
+		segs = append(segs, boldSegment{text: text[plainStart:]})
+	}
+	return segs
+}
+
+// openingBoldMarker returns "**" or "__" if text[i:] starts a usable bold opener, else "".
+func openingBoldMarker(text string, i int, inCode []bool) string {
+	for _, m := range []string{"**", "__"} {
+		if isBoldMarker(text, i, m, true, inCode) {
+			return m
+		}
+	}
+	return ""
+}
+
+// isBoldMarker reports whether text[i:] starts bold marker m (outside any code span) as an
+// opener or a closer; "__" additionally needs the word-boundary rules described on splitBoldSegments.
+func isBoldMarker(text string, i int, m string, opener bool, inCode []bool) bool {
+	if !strings.HasPrefix(text[i:], m) || inCode[i] {
+		return false
+	}
+	if m == "**" {
+		return true
+	}
+	before, _ := utf8.DecodeLastRuneInString(text[:i])
+	after, _ := utf8.DecodeRuneInString(text[i+2:])
+	if opener {
+		return (i == 0 || !isWordRune(before)) && i+2 < len(text) && !unicode.IsSpace(after)
+	}
+	return i > 0 && !unicode.IsSpace(before) && (i+2 >= len(text) || !isWordRune(after))
+}
+
+// codeAwareRunsXML renders a bold or plain segment, rendering each "`code`" span as a monospace
+// run (bold if the segment is) and handing the text between spans to mathAwareRunsXML.
+func codeAwareRunsXML(text string, bold bool, warnings *mathWarnings) string {
 	var b strings.Builder
 	last := 0
-	for _, loc := range reBold.FindAllStringSubmatchIndex(text, -1) {
+	for _, loc := range reCodeSpan.FindAllStringSubmatchIndex(text, -1) {
 		if loc[0] > last {
-			b.WriteString(mathAwareRunsXML(text[last:loc[0]], false, warnings))
+			b.WriteString(mathAwareRunsXML(text[last:loc[0]], bold, warnings))
 		}
-		b.WriteString(mathAwareRunsXML(text[loc[2]:loc[3]], true, warnings))
+		b.WriteString(codeRunXML(text[loc[2]:loc[3]], bold))
 		last = loc[1]
 	}
 	if last < len(text) {
-		b.WriteString(mathAwareRunsXML(text[last:], false, warnings))
+		b.WriteString(mathAwareRunsXML(text[last:], bold, warnings))
 	}
 	return b.String()
 }
@@ -1634,8 +1754,12 @@ func runXML(text string, bold bool) string {
 // font. Content goes through the same xmlTextReplacer escaping as any other run — a code span's
 // "<", ">", and "&" are exactly as unsafe in <a:t> as they'd be in plain text, so this reuses
 // runXML's escaping path rather than reimplementing it.
-func codeRunXML(text string) string {
-	return `<a:r><a:rPr lang="en-US" dirty="0"><a:latin typeface="Consolas"/></a:rPr><a:t>` + xmlTextReplacer.Replace(text) + `</a:t></a:r>`
+func codeRunXML(text string, bold bool) string {
+	attr := ""
+	if bold {
+		attr = ` b="1"`
+	}
+	return `<a:r><a:rPr lang="en-US"` + attr + ` dirty="0"><a:latin typeface="Consolas"/></a:rPr><a:t>` + xmlTextReplacer.Replace(text) + `</a:t></a:r>`
 }
 
 // bulletLine is one bullet's text and indentation level (0 = top-level, 1 = an indented
@@ -1645,6 +1769,37 @@ func codeRunXML(text string) string {
 type bulletLine struct {
 	text  string
 	level int
+	num   int // > 0 for a numbered-list item ("3. text" in Slide.Content): its written number
+}
+
+// reNumberedLine matches a numbered-list line ("1. text" / "1) text") with indentation already trimmed.
+var reNumberedLine = regexp.MustCompile(`^(\d{1,3})[.)]\s+(\S.*)$`)
+
+// paragraphPropsXML returns the <a:pPr> for bullets[i]: indentation level for sub-bullets, and
+// an auto-numbering bullet for numbered items. Consecutive numbered items form one sequence, so
+// the first number of the run (when not 1) is stamped as startAt on each member — PowerPoint
+// continues a sequence only across paragraphs with identical numbering properties.
+func paragraphPropsXML(bullets []bulletLine, i int) string {
+	b := bullets[i]
+	if b.num == 0 {
+		if b.level >= 1 {
+			return `<a:pPr lvl="1"/>`
+		}
+		return ""
+	}
+	first := i
+	for first > 0 && bullets[first-1].num > 0 && bullets[first-1].level == b.level {
+		first--
+	}
+	startAt := ""
+	if n := bullets[first].num; n != 1 {
+		startAt = fmt.Sprintf(` startAt="%d"`, n)
+	}
+	marL, lvl := 457200, ""
+	if b.level >= 1 {
+		marL, lvl = 914400, ` lvl="1"`
+	}
+	return fmt.Sprintf(`<a:pPr marL="%d" indent="-457200"%s><a:buFont typeface="+mj-lt"/><a:buAutoNum type="arabicPeriod"%s/></a:pPr>`, marL, lvl, startAt)
 }
 
 // splitBullets splits content on newlines into non-empty bullet lines, detecting each line's
@@ -1663,7 +1818,15 @@ func splitBullets(content string) []bulletLine {
 		if indent := len(trimmedRight) - len(trimmed); indent >= 2 {
 			level = 1
 		}
-		bullets = append(bullets, bulletLine{text: trimmed, level: level})
+		bl := bulletLine{text: trimmed, level: level}
+		if m := reNumberedLine.FindStringSubmatch(trimmed); m != nil {
+			bl.num, _ = strconv.Atoi(m[1])
+			bl.text = m[2]
+			if bl.num == 0 {
+				bl.num = 1 // "0." is a legal start but 0 is our "not numbered" marker
+			}
+		}
+		bullets = append(bullets, bl)
 	}
 	return bullets
 }
