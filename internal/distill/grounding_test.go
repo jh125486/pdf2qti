@@ -292,7 +292,7 @@ func TestVerifyGroundingFieldCoverage(t *testing.T) {
 		Vocabulary: []distill.VocabTerm{{Term: "fact", Definition: "fact"}},
 		Theorems:   []distill.Theorem{{Name: "fact", Statement: "fact"}},
 		Sections:   []distill.Section{{Title: "fact", Summary: "fact"}},
-		Agenda:     []string{"fact"}, Slides: []distill.Slide{{Title: "fact", Content: "fact", Tag: "fact", Diagram: &distill.Diagram{Source: "fact", Alt: "fact", Caption: "fact"}}},
+		Agenda:     []string{"fact"}, Slides: []distill.Slide{{Title: "fact", Content: "fact", Code: "fact", Tag: "fact", Diagram: &distill.Diagram{Source: "fact", Alt: "fact", Caption: "fact"}}},
 	}
 	var seen []string
 	model := &groundingLLM{
@@ -324,7 +324,7 @@ func TestVerifyGroundingFieldCoverage(t *testing.T) {
 		t.Fatalf("findings=%v", findings)
 	}
 	slices.Sort(seen)
-	want := []string{"/agenda/0", "/key_concepts/0", "/material_overview", "/module_name", "/objectives/0", "/overview", "/sections/0", "/slides/0/content", "/slides/0/diagram/alt", "/slides/0/diagram/caption", "/slides/0/diagram/source", "/slides/0/tag", "/slides/0/title", "/teaching_notes", "/text", "/theorems/0", "/vocabulary/0"}
+	want := []string{"/agenda/0", "/key_concepts/0", "/material_overview", "/module_name", "/objectives/0", "/overview", "/sections/0", "/slides/0/code", "/slides/0/content", "/slides/0/diagram/alt", "/slides/0/diagram/caption", "/slides/0/diagram/source", "/slides/0/tag", "/slides/0/title", "/teaching_notes", "/text", "/theorems/0", "/vocabulary/0"}
 	slices.Sort(want)
 	if !slices.Equal(seen, want) {
 		t.Fatalf("IDs=%v want=%v", seen, want)

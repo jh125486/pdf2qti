@@ -443,6 +443,7 @@ func groundingItems(dc *DistilledContext) []groundingItem {
 	for i := range dc.Slides {
 		add(fmt.Sprintf("/slides/%d/title", i), &dc.Slides[i].Title)
 		add(fmt.Sprintf("/slides/%d/content", i), &dc.Slides[i].Content)
+		add(fmt.Sprintf("/slides/%d/code", i), &dc.Slides[i].Code)
 		add(fmt.Sprintf("/slides/%d/tag", i), &dc.Slides[i].Tag)
 		if dc.Slides[i].Diagram != nil {
 			add(fmt.Sprintf("/slides/%d/diagram/source", i), &dc.Slides[i].Diagram.Source)
