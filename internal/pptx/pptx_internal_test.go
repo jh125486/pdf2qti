@@ -334,18 +334,26 @@ func TestLayoutCodeSlide_Table(t *testing.T) {
 		code        string
 		wantMinFont int
 		wantMaxFont int
+		wantErr     bool
 	}{
 		{name: "short snippet gets the max font", code: "int x;", wantMinFont: 20, wantMaxFont: 20},
-		{name: "wide line shrinks font to fit width", code: long, wantMinFont: 10, wantMaxFont: 13},
+		{name: "wide line wraps rather than overflowing", code: long, wantMinFont: 10, wantMaxFont: 20},
 		{name: "many lines shrink font to fit height", code: strings.Repeat("a\n", 29) + "a", wantMinFont: 10, wantMaxFont: 14},
-		{name: "never below the floor", code: strings.Repeat(long+"\n", 40), wantMinFont: 10, wantMaxFont: 10},
+		{name: "tight spacing rescues a block that just overflows at 10pt", code: strings.Repeat("a\n", 32) + "a", wantMinFont: 10, wantMaxFont: 10},
+		{name: "code that cannot fit at all is an error", code: strings.Repeat("a\n", 80) + "a", wantErr: true},
 		{name: "bullets share the area", bullets: []bulletLine{{text: "one"}, {text: "two"}}, code: "a\nb\nc", wantMinFont: 14, wantMaxFont: 20},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			geom := defaultBodyGeometry
-			l := layoutCodeSlide(tt.bullets, tt.code, geom)
+			l, err := layoutCodeSlide(tt.bullets, tt.code, geom)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err=%v wantErr=%v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				return
+			}
 			if l.fontPt < tt.wantMinFont || l.fontPt > tt.wantMaxFont {
 				t.Errorf("fontPt=%d, want within [%d,%d]", l.fontPt, tt.wantMinFont, tt.wantMaxFont)
 			}
@@ -373,6 +381,9 @@ func TestSetPlaceholderXfrm_Table(t *testing.T) {
 	}{
 		{name: "empty self-closing spPr", spPr: `<p:spPr/>`, wantS: `<p:spPr>` + want + `</p:spPr>`},
 		{name: "spPr with existing xfrm", spPr: `<p:spPr><a:xfrm><a:off x="9" y="9"/><a:ext cx="9" cy="9"/></a:xfrm></p:spPr>`, wantS: `<p:spPr>` + want + `</p:spPr>`},
+		{name: "spPr with attributes, self-closing", spPr: `<p:spPr bwMode="auto"/>`, wantS: `<p:spPr bwMode="auto">` + want + `</p:spPr>`},
+		{name: "spPr with attributes and content", spPr: `<p:spPr bwMode="auto"><a:prstGeom prst="rect"/></p:spPr>`, wantS: `<p:spPr bwMode="auto">` + want + `<a:prstGeom prst="rect"/></p:spPr>`},
+		{name: "self-closing xfrm is replaced, not duplicated", spPr: `<p:spPr><a:xfrm/></p:spPr>`, wantS: `<p:spPr>` + want + `</p:spPr>`},
 		{name: "spPr without xfrm", spPr: `<p:spPr><a:prstGeom prst="rect"/></p:spPr>`, wantS: `<p:spPr>` + want + `<a:prstGeom prst="rect"/></p:spPr>`},
 	}
 	for _, tt := range tests {

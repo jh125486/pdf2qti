@@ -531,46 +531,47 @@ func fillContentSlideBody(prototypeXML []byte, slide distill.Slide, index int, g
 		return nil, fmt.Errorf("set title for slide %d: %w", index+1, err)
 	}
 	bullets := splitBullets(slide.Content)
-	hasCode := strings.TrimSpace(slide.Code) != ""
-	if hasCode && !geomOK {
-		geom, geomOK = defaultBodyGeometry, true
+	if strings.TrimSpace(slide.Code) != "" {
+		if !geomOK {
+			geom = defaultBodyGeometry
+		}
+		return fillCodeSlideBody(body, slide, bullets, index, geom, warnings)
 	}
 	var scale *autofitScale
-	var layout codeLayout
-	if hasCode {
-		layout = layoutCodeSlide(bullets, slide.Code, geom)
-		if len(bullets) > 0 {
-			scale = estimateAutofitScale(bullets, bodyGeometry{
-				widthEMU: geom.widthEMU, heightEMU: layout.bulletsH,
-				fontSizeHundredths: geom.fontSizeHundredths, lineSpacePermille: geom.lineSpacePermille,
-			})
-		}
-	} else if geomOK {
+	if geomOK {
 		scale = estimateAutofitScale(bullets, geom)
 	}
-	switch {
-	case hasCode && len(bullets) == 0:
-		// Nothing to put in the body placeholder: drop it so an empty prompt box doesn't sit
-		// underneath the code box.
-		if body, err = removePlaceholder(body, "body"); err != nil {
-			return nil, fmt.Errorf("set content for slide %d: %w", index+1, err)
-		}
-	default:
-		body, err = setPlaceholderBullets(body, "body", bullets, scale, warnings)
-		if err != nil {
-			return nil, fmt.Errorf("set content for slide %d: %w", index+1, err)
-		}
-		if hasCode {
+	body, err = setPlaceholderBullets(body, "body", bullets, scale, warnings)
+	if err != nil {
+		return nil, fmt.Errorf("set content for slide %d: %w", index+1, err)
+	}
+	return body, nil
+}
+
+// fillCodeSlideBody fills the body placeholder with bullets (shrunk to make room, with its own
+// autofit scale) and adds slide.Code in a monospace box beneath them; with no bullets the body
+// placeholder is dropped so an empty prompt box doesn't sit underneath the code box. body already
+// has its title set.
+func fillCodeSlideBody(body []byte, slide distill.Slide, bullets []bulletLine, index int, geom bodyGeometry, warnings *mathWarnings) ([]byte, error) {
+	layout, err := layoutCodeSlide(bullets, slide.Code, geom)
+	if err != nil {
+		return nil, fmt.Errorf("slide %d (%q): %w", index+1, slide.Title, err)
+	}
+	if len(bullets) == 0 {
+		body, err = removePlaceholder(body, "body")
+	} else {
+		bulletGeom := geom
+		bulletGeom.heightEMU = layout.bulletsH
+		body, err = setPlaceholderBullets(body, "body", bullets, estimateAutofitScale(bullets, bulletGeom), warnings)
+		if err == nil {
 			body, err = setPlaceholderXfrm(body, "body", geom.offXEMU, geom.offYEMU, geom.widthEMU, layout.bulletsH)
-			if err != nil {
-				return nil, fmt.Errorf("set content for slide %d: %w", index+1, err)
-			}
 		}
 	}
-	if hasCode {
-		if body, err = appendCodeBox(body, layout, geom); err != nil {
-			return nil, fmt.Errorf("add code to slide %d: %w", index+1, err)
-		}
+	if err != nil {
+		return nil, fmt.Errorf("set content for slide %d: %w", index+1, err)
+	}
+	if body, err = appendCodeBox(body, layout, geom); err != nil {
+		return nil, fmt.Errorf("add code to slide %d: %w", index+1, err)
 	}
 	return body, nil
 }

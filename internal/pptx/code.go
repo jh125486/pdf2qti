@@ -3,7 +3,6 @@ package pptx
 import (
 	"bytes"
 	"fmt"
-	"math"
 	"regexp"
 	"strings"
 )
@@ -29,12 +28,14 @@ const (
 )
 
 // codeLayout is the computed geometry (EMU) and font size of a slide's code box, plus the height
-// left for the bullet placeholder above it (0 when the slide has no bullets).
+// left for the bullet placeholder above it (0 when the slide has no bullets). lnSpcPct is the
+// paragraph line spacing in percent (100 unless the code only fits by tightening it).
 type codeLayout struct {
 	bulletsH int
 	codeY    int
 	codeH    int
 	fontPt   int
+	lnSpcPct int
 	lines    []string
 }
 
@@ -44,37 +45,52 @@ func codeLines(code string) []string {
 	return strings.Split(code, "\n")
 }
 
+// visualLines is how many rows lines occupy at font size fs once any line wider than the box
+// wraps (the text box uses wrap="square").
+func visualLines(lines []string, innerWPt, fs float64) int {
+	perLine := max(1, int(innerWPt/(codeCharWidth*fs)))
+	n := 0
+	for _, l := range lines {
+		n += max(1, (len([]rune(l))+perLine-1)/perLine)
+	}
+	return n
+}
+
 // layoutCodeSlide places a code box in geom's body area beneath bullets: bullets keep what they
 // need (bounded so the code keeps room for at least its preferred font size), the code box gets
-// the rest, and its font is the largest whole-point size (10-20pt) at which the longest line fits
-// the box width and all lines fit its height.
-func layoutCodeSlide(bullets []bulletLine, code string, geom bodyGeometry) codeLayout {
+// the rest, and its font is the largest whole-point size (10-20pt) at which every line, counting
+// wrapped rows, fits the box height. If even 10pt overflows, line spacing is tightened (down to
+// 80%) before giving up with an error asking the author to split the code across slides.
+func layoutCodeSlide(bullets []bulletLine, code string, geom bodyGeometry) (codeLayout, error) {
 	lines := codeLines(code)
-	maxLen := 1
-	for _, l := range lines {
-		maxLen = max(maxLen, len([]rune(l)))
-	}
 	innerWPt := float64(geom.widthEMU-2*codeBoxInsetLREMU) / emuPerPoint
-	fsW := innerWPt / (codeCharWidth * float64(maxLen))
-	heightFor := func(fs float64) int {
-		return int(float64(len(lines))*fs*codeLineHeight*emuPerPoint) + 2*codeBoxInsetTBEMU
+	heightFor := func(fs float64, lnSpcPct int) int {
+		rows := float64(visualLines(lines, innerWPt, fs))
+		return int(rows*fs*codeLineHeight*float64(lnSpcPct)/100*emuPerPoint) + 2*codeBoxInsetTBEMU
 	}
 
-	l := codeLayout{lines: lines, codeY: geom.offYEMU}
+	l := codeLayout{lines: lines, codeY: geom.offYEMU, lnSpcPct: 100}
 	codeAvail := geom.heightEMU
 	if len(bullets) > 0 {
 		needed := int(bulletsHeightPt(bullets, geom, 1)*emuPerPoint) + 2*codeBoxInsetTBEMU
-		wanted := heightFor(math.Min(math.Min(fsW, codeMaxFontPt), codePrefFontPt))
+		wanted := heightFor(codePrefFontPt, 100)
 		l.bulletsH = max(geom.heightEMU/5, min(needed, geom.heightEMU-codeBoxGapEMU-wanted))
 		l.codeY = geom.offYEMU + l.bulletsH + codeBoxGapEMU
 		codeAvail = geom.heightEMU - l.bulletsH - codeBoxGapEMU
 	}
-	fsH := float64(codeAvail-2*codeBoxInsetTBEMU) / emuPerPoint / (float64(len(lines)) * codeLineHeight)
-	fs := math.Floor(math.Min(math.Min(fsW, fsH), codeMaxFontPt))
-	fs = math.Max(fs, codeMinFontPt)
-	l.fontPt = int(fs)
-	l.codeH = min(codeAvail, heightFor(fs))
-	return l
+
+	for _, pct := range []int{100, 90, 80} {
+		for fs := codeMaxFontPt; fs >= codeMinFontPt; fs-- {
+			if pct != 100 && fs != codeMinFontPt {
+				continue // only tighten spacing once the font is already at its floor
+			}
+			if h := heightFor(fs, pct); h <= codeAvail {
+				l.fontPt, l.lnSpcPct, l.codeH = int(fs), pct, h
+				return l, nil
+			}
+		}
+	}
+	return codeLayout{}, fmt.Errorf("code block (%d lines) does not fit the slide at %gpt; split it across slides", len(lines), codeMinFontPt)
 }
 
 // placeholderShape returns the byte range of the <p:sp> shape holding <p:ph type="phType".../>.
@@ -103,8 +119,11 @@ func removePlaceholder(slideXML []byte, phType string) ([]byte, error) {
 	return append(append([]byte(nil), slideXML[:start]...), slideXML[end:]...), nil
 }
 
-var reSpPr = regexp.MustCompile(`(?s)<p:spPr\s*/>|<p:spPr>.*?</p:spPr>`)
-var reXfrm = regexp.MustCompile(`(?s)<a:xfrm\b.*?</a:xfrm>`)
+var (
+	reSpPr     = regexp.MustCompile(`(?s)<p:spPr\b[^>]*/>|<p:spPr\b[^>]*>.*?</p:spPr>`)
+	reSpPrOpen = regexp.MustCompile(`^<p:spPr\b[^>]*>`)
+	reXfrm     = regexp.MustCompile(`(?s)<a:xfrm\b[^>]*/>|<a:xfrm\b.*?</a:xfrm>`)
+)
 
 // setPlaceholderXfrm overrides the phType placeholder's position and size on the slide. All four
 // values are always written together: a partial xfrm (say only offset-y and height) leaves the
@@ -121,14 +140,15 @@ func setPlaceholderXfrm(slideXML []byte, phType string, x, y, w, h int) ([]byte,
 		return nil, fmt.Errorf("no <p:spPr> in %q placeholder shape", phType)
 	}
 	spPr := string(block[loc[0]:loc[1]])
+	open := reSpPrOpen.FindString(spPr) // keeps any attributes on the element
 	var newSpPr string
 	switch {
-	case strings.HasSuffix(spPr, "/>"):
-		newSpPr = "<p:spPr>" + xfrm + "</p:spPr>"
+	case strings.HasSuffix(open, "/>"):
+		newSpPr = strings.TrimSuffix(open, "/>") + ">" + xfrm + "</p:spPr>"
 	case reXfrm.MatchString(spPr):
 		newSpPr = reXfrm.ReplaceAllLiteralString(spPr, xfrm)
 	default:
-		newSpPr = strings.Replace(spPr, "<p:spPr>", "<p:spPr>"+xfrm, 1)
+		newSpPr = open + xfrm + strings.TrimPrefix(spPr, open)
 	}
 	out := append([]byte(nil), slideXML[:start+loc[0]]...)
 	out = append(out, newSpPr...)
@@ -151,7 +171,7 @@ func appendCodeBox(slideXML []byte, l codeLayout, geom bodyGeometry) ([]byte, er
 	b.WriteString(`<a:solidFill><a:srgbClr val="F2F2F2"/></a:solidFill><a:ln w="9525"><a:solidFill><a:srgbClr val="D9D9D9"/></a:solidFill></a:ln></p:spPr>`)
 	fmt.Fprintf(&b, `<p:txBody><a:bodyPr wrap="square" lIns="%d" tIns="%d" rIns="%d" bIns="%d" rtlCol="0" anchor="t"><a:noAutofit/></a:bodyPr><a:lstStyle/>`,
 		codeBoxInsetLREMU, codeBoxInsetTBEMU, codeBoxInsetLREMU, codeBoxInsetTBEMU)
-	const pPr = `<a:pPr marL="0" indent="0" algn="l"><a:lnSpc><a:spcPct val="100000"/></a:lnSpc><a:spcBef><a:spcPts val="0"/></a:spcBef><a:spcAft><a:spcPts val="0"/></a:spcAft><a:buNone/></a:pPr>`
+	pPr := fmt.Sprintf(`<a:pPr marL="0" indent="0" algn="l"><a:lnSpc><a:spcPct val="%d"/></a:lnSpc><a:spcBef><a:spcPts val="0"/></a:spcBef><a:spcAft><a:spcPts val="0"/></a:spcAft><a:buNone/></a:pPr>`, l.lnSpcPct*1000)
 	for _, line := range l.lines {
 		if strings.TrimSpace(line) == "" {
 			fmt.Fprintf(&b, `<a:p>%s<a:endParaRPr lang="en-US" sz="%d" dirty="0"><a:latin typeface="Consolas"/></a:endParaRPr></a:p>`, pPr, sz)
