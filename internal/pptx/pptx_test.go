@@ -3,6 +3,8 @@ package pptx_test
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -1875,18 +1877,18 @@ func TestRender_ContentKinds(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			out := renderRealTemplate(t, contextWithSlides(tt.slide), nil)
-			xml := string(out["ppt/slides/slide3.xml"])
-			mustContainAll(t, "slide3.xml", xml, tt.wantAll...)
+			slideXML := string(out["ppt/slides/slide3.xml"])
+			mustContainAll(t, "slide3.xml", slideXML, tt.wantAll...)
 			for _, bad := range tt.wantNone {
-				if strings.Contains(xml, bad) {
-					t.Errorf("slide3.xml unexpectedly contains %q:\n%s", bad, xml)
+				if strings.Contains(slideXML, bad) {
+					t.Errorf("slide3.xml unexpectedly contains %q:\n%s", bad, slideXML)
 				}
 			}
 			// The spTree group's own (0,0) extent is by design; every shape's must be non-zero.
-			shapes := regexp.MustCompile(`(?s)<p:grpSpPr>.*?</p:grpSpPr>`).ReplaceAllString(xml, "")
+			shapes := regexp.MustCompile(`(?s)<p:grpSpPr>.*?</p:grpSpPr>`).ReplaceAllString(slideXML, "")
 			for _, m := range regexp.MustCompile(`<a:ext cx="(\d+)" cy="(\d+)"/>`).FindAllStringSubmatch(shapes, -1) {
 				if m[1] == "0" || m[2] == "0" {
-					t.Errorf("zero-sized shape extent %v in:\n%s", m[0], xml)
+					t.Errorf("zero-sized shape extent %v in:\n%s", m[0], slideXML)
 				}
 			}
 		})
@@ -1912,6 +1914,83 @@ func TestRender_NoStoredEntriesWithDataDescriptor(t *testing.T) {
 	for _, f := range zr.File {
 		if f.Method == zip.Store && f.Flags&0x8 != 0 {
 			t.Errorf("entry %q is Stored with a data descriptor", f.Name)
+		}
+	}
+}
+
+// TestRender_AgendaNumberedItemsHaveNoLiteralPrefix: an agenda item written "1. Topic" renders as
+// plain "Topic" and still counts as one agenda item toward the 3-8 limit.
+func TestRender_AgendaNumberedItemsHaveNoLiteralPrefix(t *testing.T) {
+	t.Parallel()
+
+	dc := contextWithSlides(distill.Slide{Title: "T", Content: "x", Tag: "ch1"})
+	dc.Agenda = []string{"1. Basics", "2) Pointers", "3. Memory"}
+	out := renderRealTemplate(t, dc, nil)
+	var all strings.Builder
+	for name, data := range out {
+		if strings.HasPrefix(name, "ppt/slides/slide") && strings.HasSuffix(name, ".xml") {
+			all.Write(data)
+		}
+	}
+	mustContainAll(t, "slides", all.String(), "<a:t>Basics</a:t>", "<a:t>Pointers</a:t>", "<a:t>Memory</a:t>")
+	for _, bad := range []string{"1. Basics", "2) Pointers", "3. Memory"} {
+		if strings.Contains(all.String(), bad) {
+			t.Errorf("slides unexpectedly contain literal %q", bad)
+		}
+	}
+}
+
+// TestRender_InvalidXMLCharactersAreDropped: control characters (form feed, ANSI escape) in any
+// user text must not make the slide XML unparseable.
+func TestRender_InvalidXMLCharactersAreDropped(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		slide distill.Slide
+	}{
+		{name: "code", slide: distill.Slide{Title: "Code", Code: "int a;\x0c\nputs(\"\x1b[31mred\x1b[0m\");\x00", Tag: "ch1"}},
+		{name: "bullets and title", slide: distill.Slide{Title: "T\x0citle", Content: "a\x1b[1mb\x0bc\ufffe", Tag: "ch1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			out := renderRealTemplate(t, contextWithSlides(tt.slide), nil)
+			slide := out["ppt/slides/slide3.xml"]
+			dec := xml.NewDecoder(bytes.NewReader(slide))
+			for {
+				if _, err := dec.Token(); err != nil {
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					t.Fatalf("slide3.xml is not well-formed XML: %v", err)
+				}
+			}
+			for _, bad := range []string{"\x0c", "\x1b", "\x00", "\x0b"} {
+				if bytes.Contains(slide, []byte(bad)) {
+					t.Errorf("slide3.xml still contains %q", bad)
+				}
+			}
+			if tt.name == "code" {
+				mustContainAll(t, "slide3.xml", string(slide), "[31mred[0m")
+			}
+		})
+	}
+}
+
+// TestRender_CodeTooLongNamesSlide: code that cannot fit even at the minimum font and tightest
+// spacing fails Render with an error naming the slide.
+func TestRender_CodeTooLongNamesSlide(t *testing.T) {
+	t.Parallel()
+
+	slide := distill.Slide{Title: "Huge listing", Code: strings.Repeat("int a;\n", 200), Tag: "ch1"}
+	_, err := pptx.Render("testdata/template.pptx", contextWithSlides(slide), "Test University", nil, filepath.Join(t.TempDir(), "out.pptx"))
+	if err == nil {
+		t.Fatal("expected an error for code that does not fit")
+	}
+	for _, want := range []string{"slide 1", "Huge listing", "split it across slides"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q missing %q", err, want)
 		}
 	}
 }

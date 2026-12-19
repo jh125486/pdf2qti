@@ -399,3 +399,53 @@ func TestSetPlaceholderXfrm_Table(t *testing.T) {
 		})
 	}
 }
+
+func TestStripInvalidXML_Table(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "plain text untouched", in: "hello\tworld\r\n", want: "hello\tworld\r\n"},
+		{name: "form feed and ANSI escape char dropped", in: "a\x0cb\x1b[0mc", want: "ab[0mc"},
+		{name: "NUL and FFFE FFFF dropped", in: "a\x00b\ufffec\uffff", want: "abc"},
+		{name: "invalid UTF-8 byte dropped", in: "a\xffb", want: "ab"},
+		{name: "non-BMP and CJK kept", in: "\U0001F600 \u4e2d", want: "\U0001F600 \u4e2d"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := stripInvalidXML(tt.in); got != tt.want {
+				t.Errorf("stripInvalidXML(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestVisualLines_Table(t *testing.T) {
+	t.Parallel()
+
+	// innerWPt/(0.6*fs) = 10 columns per row.
+	const fs, innerW = 10.0, 60.0
+	tests := []struct {
+		name  string
+		lines []string
+		want  int
+	}{
+		{name: "short lines one row each", lines: []string{"abc", ""}, want: 2},
+		{name: "ASCII exactly one row", lines: []string{"0123456789"}, want: 1},
+		{name: "ASCII wraps to two rows", lines: []string{"01234567890"}, want: 2},
+		{name: "six wide runes are 12 columns so two rows", lines: []string{"\u4e2d\u6587\u4e2d\u6587\u4e2d\u6587"}, want: 2},
+		{name: "five wide runes are 10 columns so one row", lines: []string{"\u4e2d\u6587\u4e2d\u6587\u4e2d"}, want: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := visualLines(tt.lines, innerW, fs); got != tt.want {
+				t.Errorf("visualLines = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}

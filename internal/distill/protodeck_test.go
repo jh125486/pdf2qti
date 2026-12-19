@@ -843,6 +843,36 @@ func TestParseProtoDeck_FencedCodeAndNumberedLists(t *testing.T) {
 			want: distill.Slide{Title: "Hello", Code: "```c\nint a;\n```", Tag: "ch01"},
 		},
 		{
+			name: "tilde fence keeps dash and hash lines as code",
+			body: "# Hello\n\n~~~sh\n# a comment\n- not a bullet\n~~~\n",
+			want: distill.Slide{Title: "Hello", Code: "# a comment\n- not a bullet", Tag: "ch01"},
+		},
+		{
+			name: "tilde fence is not closed by backticks",
+			body: "# Hello\n\n~~~md\n```\n- not a bullet\n```\n~~~\n",
+			want: distill.Slide{Title: "Hello", Code: "```\n- not a bullet\n```", Tag: "ch01"},
+		},
+		{
+			name: "backtick fence is not closed by tildes",
+			body: "# Hello\n\n```md\n~~~\n- not a bullet\n~~~\n```\n",
+			want: distill.Slide{Title: "Hello", Code: "~~~\n- not a bullet\n~~~", Tag: "ch01"},
+		},
+		{
+			name: "tilde fence needs a closing run at least as long",
+			body: "# Hello\n\n~~~~\n~~~\n- x\n~~~~\n",
+			want: distill.Slide{Title: "Hello", Code: "~~~\n- x", Tag: "ch01"},
+		},
+		{
+			name: "fence indented in a list item strips that indent from code",
+			body: "# Hello\n\n- item\n  ```c\n  if (x) {\n      y();\n  }\n  ```\n",
+			want: distill.Slide{Title: "Hello", Content: "item", Code: "if (x) {\n    y();\n}", Tag: "ch01"},
+		},
+		{
+			name: "fence indent strips only up to the fence indent",
+			body: "# Hello\n\n  ```c\nint a;\n    int b;\n  ```\n",
+			want: distill.Slide{Title: "Hello", Code: "int a;\n  int b;", Tag: "ch01"},
+		},
+		{
 			name: "numbered list items keep their prefix",
 			body: "# Steps\n\n1. compile\n2. link\n  3) sub step\n- plain\n",
 			want: distill.Slide{Title: "Steps", Content: "1. compile\n2. link\n  3) sub step\nplain", Tag: "ch01"},
@@ -862,6 +892,29 @@ func TestParseProtoDeck_FencedCodeAndNumberedLists(t *testing.T) {
 			}
 			if len(slides) != 1 || slides[0] != tt.want {
 				t.Fatalf("got %+v, want %+v", slides, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseProtoDeck_UnclosedFenceAtEndOfSlide(t *testing.T) {
+	t.Parallel()
+
+	const head = "# Deck\n\n---\n\n<!-- meta: 1 agenda -->\n# Agenda\n\n- a\n\n---\n\n<!-- meta: 2 ch01 -->\n"
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "backtick fence", body: "# Hello\n\n```c\nint a;\n"},
+		{name: "tilde fence", body: "# Hello\n\n~~~c\nint a;\n"},
+		{name: "tilde fence closed only by backticks", body: "# Hello\n\n~~~c\nint a;\n```\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, _, _, err := distill.ParseProtoDeck(head + tt.body)
+			if err == nil || !strings.Contains(err.Error(), "unterminated fenced code block") {
+				t.Fatalf("err = %v, want unterminated fenced code block error", err)
 			}
 		})
 	}

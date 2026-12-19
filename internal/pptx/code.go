@@ -45,13 +45,43 @@ func codeLines(code string) []string {
 	return strings.Split(code, "\n")
 }
 
+// displayWidth is the number of monospace columns s occupies: East Asian wide and fullwidth
+// runes take two.
+func displayWidth(s string) int {
+	n := 0
+	for _, r := range s {
+		n++
+		if isWideRune(r) {
+			n++
+		}
+	}
+	return n
+}
+
+// wideRanges are approximate East Asian Wide/Fullwidth rune ranges (inclusive).
+var wideRanges = [][2]rune{
+	{0x1100, 0x115F}, {0x2E80, 0x303E}, {0x3041, 0x33FF}, {0x3400, 0x4DBF}, {0x4E00, 0x9FFF},
+	{0xA000, 0xA4CF}, {0xAC00, 0xD7A3}, {0xF900, 0xFAFF}, {0xFE30, 0xFE6F}, {0xFF00, 0xFF60},
+	{0xFFE0, 0xFFE6}, {0x1F300, 0x1F64F}, {0x1F900, 0x1F9FF}, {0x20000, 0x3FFFD},
+}
+
+// isWideRune reports whether r is an East Asian Wide or Fullwidth character (approximate).
+func isWideRune(r rune) bool {
+	for _, w := range wideRanges {
+		if r >= w[0] && r <= w[1] {
+			return true
+		}
+	}
+	return false
+}
+
 // visualLines is how many rows lines occupy at font size fs once any line wider than the box
 // wraps (the text box uses wrap="square").
 func visualLines(lines []string, innerWPt, fs float64) int {
 	perLine := max(1, int(innerWPt/(codeCharWidth*fs)))
 	n := 0
 	for _, l := range lines {
-		n += max(1, (len([]rune(l))+perLine-1)/perLine)
+		n += max(1, (displayWidth(l)+perLine-1)/perLine)
 	}
 	return n
 }

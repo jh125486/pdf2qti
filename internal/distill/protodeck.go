@@ -184,7 +184,26 @@ var reProtoSeparator = regexp.MustCompile(`^---\s*$`)
 // (splitProtoDeckBlocks), and the literal example would wrongly get rendered as an actual diagram
 // (findMermaidFence). A backtick run shorter than the currently-open fence's, or one carrying its
 // own info string, is just ordinary content until the real close is found.
-var reFenceLine = regexp.MustCompile("^(`{3,})([^`]*)$")
+//
+// Tilde fences (~~~) are accepted too, per CommonMark; a tilde fence's info string may contain
+// backticks. A fence is only closed by a run of the same character as its opener, at least as long.
+var reFenceLine = regexp.MustCompile("^(`{3,}|~{3,})(.*)$")
+
+// matchFence reports whether the already-trimmed line is a fence line, returning the marker run
+// (all backticks or all tildes) and the remaining info string. A backtick run followed by text
+// containing a backtick is not a fence (see reFenceLine).
+func matchFence(trimmed string) (marker, info string, ok bool) {
+	m := reFenceLine.FindStringSubmatch(trimmed)
+	if len(m) == 0 || (m[1][0] == '`' && strings.Contains(m[2], "`")) {
+		return "", "", false
+	}
+	return m[1], m[2], true
+}
+
+// closesFence reports whether a fence line (marker, info) closes a fence opened with openMarker.
+func closesFence(openMarker, marker, info string) bool {
+	return strings.TrimSpace(info) == "" && marker[0] == openMarker[0] && len(marker) >= len(openMarker)
+}
 
 // splitProtoDeckBlocks splits markdown into "---"-separated blocks the way GenerateProtoDeck emits
 // them, except a "---" line inside an open fenced code block (``` ... ```, any info string, any
@@ -199,27 +218,26 @@ func splitProtoDeckBlocks(markdown string) ([]string, error) {
 	lines := strings.Split(markdown, "\n")
 	blocks := make([]string, 0, 8)
 	current := make([]string, 0, len(lines))
-	var fenceLen int
+	var fence string
 	var fenceOpenedAtLine int
 	for i, line := range lines {
-		if m := reFenceLine.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
-			backticks, rest := m[1], strings.TrimSpace(m[2])
+		if marker, info, ok := matchFence(strings.TrimSpace(line)); ok {
 			switch {
-			case fenceLen == 0:
-				fenceLen = len(backticks)
+			case fence == "":
+				fence = marker
 				fenceOpenedAtLine = i + 1
-			case rest == "" && len(backticks) >= fenceLen:
-				fenceLen = 0
+			case closesFence(fence, marker, info):
+				fence = ""
 			}
 		}
-		if fenceLen == 0 && reProtoSeparator.MatchString(line) {
+		if fence == "" && reProtoSeparator.MatchString(line) {
 			blocks = append(blocks, strings.Join(current, "\n"))
 			current = current[:0]
 			continue
 		}
 		current = append(current, line)
 	}
-	if fenceLen != 0 {
+	if fence != "" {
 		return nil, fmt.Errorf("unterminated fenced code block opened at line %d", fenceOpenedAtLine)
 	}
 	return append(blocks, strings.Join(current, "\n")), nil
@@ -323,16 +341,15 @@ var reMermaidInfoString = regexp.MustCompile(`^mermaid[ \t]*$`)
 // ParseProtoDeck can tell that apart from a genuine validation failure.
 func findMermaidFence(lines []string, metaNum int) (open, closeAt int, err error) {
 	open, closeAt = -1, -1
-	var fenceLen int
+	var fence string
 	var isMermaidFence bool
 	for i, line := range lines {
-		m := reFenceLine.FindStringSubmatch(strings.TrimSpace(line))
-		if m == nil {
+		marker, info, ok := matchFence(strings.TrimSpace(line))
+		if !ok {
 			continue
 		}
-		backticks, info := m[1], m[2]
 		switch {
-		case fenceLen == 0:
+		case fence == "":
 			if reMermaidInfoString.MatchString(info) {
 				if open != -1 {
 					return 0, 0, fmt.Errorf("slide %d: more than one mermaid diagram in one slide block", metaNum)
@@ -342,12 +359,12 @@ func findMermaidFence(lines []string, metaNum int) (open, closeAt int, err error
 			} else {
 				isMermaidFence = false
 			}
-			fenceLen = len(backticks)
-		case strings.TrimSpace(info) == "" && len(backticks) >= fenceLen:
+			fence = marker
+		case closesFence(fence, marker, info):
 			if isMermaidFence {
 				closeAt = i
 			}
-			fenceLen = 0
+			fence = ""
 			isMermaidFence = false
 		}
 	}
@@ -453,24 +470,26 @@ func extractCodeFences(block string) (rest, code string) {
 		restLines []string
 		codes     []string
 		cur       []string
-		fenceLen  int
+		fence     string
+		indent    int // the opening fence line's leading whitespace, stripped from each code line
 	)
 	for line := range strings.SplitSeq(block, "\n") {
-		m := reFenceLine.FindStringSubmatch(strings.TrimSpace(line))
+		marker, info, isFence := matchFence(strings.TrimSpace(line))
 		switch {
-		case fenceLen == 0 && m != nil:
-			fenceLen = len(m[1])
+		case fence == "" && isFence:
+			fence = marker
+			indent = len(line) - len(strings.TrimLeft(line, " \t"))
 			cur = cur[:0]
-		case fenceLen != 0 && m != nil && strings.TrimSpace(m[2]) == "" && len(m[1]) >= fenceLen:
-			fenceLen = 0
+		case fence != "" && isFence && closesFence(fence, marker, info):
+			fence = ""
 			codes = append(codes, strings.TrimRight(strings.Join(cur, "\n"), "\n \t"))
-		case fenceLen != 0:
-			cur = append(cur, strings.TrimRight(line, " \t"))
+		case fence != "":
+			cur = append(cur, stripIndent(strings.TrimRight(line, " \t"), indent))
 		default:
 			restLines = append(restLines, line)
 		}
 	}
-	if fenceLen != 0 {
+	if fence != "" {
 		codes = append(codes, strings.TrimRight(strings.Join(cur, "\n"), "\n \t"))
 	}
 	nonEmpty := codes[:0]
@@ -480,6 +499,16 @@ func extractCodeFences(block string) (rest, code string) {
 		}
 	}
 	return strings.Join(restLines, "\n"), strings.Join(nonEmpty, "\n\n")
+}
+
+// stripIndent removes up to n leading space/tab characters from line (CommonMark's rule for
+// content lines of an indented fence), keeping any further indentation.
+func stripIndent(line string, n int) string {
+	i := 0
+	for i < n && i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	return line[i:]
 }
 
 // reNumberedItem matches an ordered-list line ("1. text" or "1) text") after indentation is trimmed.

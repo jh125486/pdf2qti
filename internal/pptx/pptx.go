@@ -58,8 +58,29 @@ var (
 	// what template.Parse sees, and "&#123;&#123;" is inert to it. Any OOXML-conformant reader
 	// (PowerPoint included) decodes the numeric reference back to a literal brace when displaying
 	// it, so this is invisible to anyone but the Go template parser it's defusing.
-	xmlTextReplacer = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "{", "&#123;", "}", "&#125;")
+	xmlTextReplacer = xmlEscaper{strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "{", "&#123;", "}", "&#125;")}
 )
+
+// xmlEscaper escapes text for placement in XML and first drops every rune that is not a valid
+// XML 1.0 Char (control characters other than tab/LF/CR, U+FFFE/U+FFFF, surrogates, invalid
+// UTF-8): such a rune can't be represented even as a character reference, so one stray form feed
+// or ANSI escape pasted into a slide would otherwise make the whole part unparseable.
+type xmlEscaper struct{ r *strings.Replacer }
+
+// Replace returns s with invalid XML characters removed and the rest escaped.
+func (e xmlEscaper) Replace(s string) string { return e.r.Replace(stripInvalidXML(s)) }
+
+// stripInvalidXML removes runes outside the XML 1.0 Char production, and invalid UTF-8 bytes.
+func stripInvalidXML(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\t', r == '\n', r == '\r',
+			r >= 0x20 && r <= 0xD7FF, r >= 0xE000 && r <= 0xFFFD, r >= 0x10000 && r <= 0x10FFFF:
+			return r
+		}
+		return -1
+	}, strings.ToValidUTF8(s, ""))
+}
 
 // markLayoutPicturesDecorative adds descr="" to every <p:cNvPr> inside a <p:pic> in a slide
 // layout part that doesn't already have a descr attribute. Layout-level pictures (logos,
@@ -510,6 +531,12 @@ func fillAgenda(parts map[string][]byte, slidePart string, agenda []string, warn
 	}
 	bullets := make([]bulletLine, len(agenda))
 	for i, item := range agenda {
+		// An agenda item written as "1. Topic" would render a literal "1. " prefix (agenda bullets
+		// are never auto-numbered), so strip it the way splitBullets does for content slides.
+		item = strings.TrimSpace(item)
+		if m := reNumberedLine.FindStringSubmatch(item); m != nil {
+			item = m[2]
+		}
 		bullets[i] = bulletLine{text: item}
 	}
 	updated, err := setPlaceholderBullets(parts[slidePart], "body", bullets, nil, warnings)
