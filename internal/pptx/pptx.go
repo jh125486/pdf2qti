@@ -1793,7 +1793,7 @@ func paragraphPropsXML(bullets []bulletLine, i int) string {
 		first--
 	}
 	startAt := ""
-	if n := bullets[first].num; n != 1 { // startAt="0" is valid OOXML, so 0 is preserved too
+	if n := bullets[first].num; n > 1 { // ST_TextBulletStartAtNum starts at 1: "0." numbers from 1
 		startAt = fmt.Sprintf(` startAt="%d"`, n)
 	}
 	marL, lvl := 457200, ""
