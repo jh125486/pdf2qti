@@ -632,6 +632,10 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 				renameErr = renameBankUI(browser, run, c.evalBool, base.String(), bankTitle, req.BankName, bankIDFromURL(bankURL))
 			}
 			if renameErr != nil {
+				if errors.Is(renameErr, errRenameUnverified) {
+					// The new title was already saved: do not claim the old one.
+					return Result{}, fmt.Errorf("the import succeeded: the questions are in Item Bank %q (%s); it was renamed from %q to %q but the rename could not be verified, so check its title in Canvas (%w)", bankIDFromURL(bankURL), bankURL, bankTitle, req.BankName, renameErr)
+				}
 				if errors.Is(renameErr, errAmbiguousBank) {
 					return Result{}, fmt.Errorf("the import succeeded: the questions are in Item Bank %q (%s), which is still titled %q; it was not renamed to %q because it could not be told apart from other banks with that title (%w)", bankIDFromURL(bankURL), bankURL, bankTitle, req.BankName, renameErr)
 				}
@@ -1192,6 +1196,9 @@ func selectRenameTarget(ctx context.Context, run chromedpRun, poll func(context.
 	if err != nil || !listed {
 		return 0, err
 	}
+	if err := awaitSearchSettled(ctx, poll, name); err != nil {
+		return 0, err
+	}
 	n, err := bankNameCountVia(ctx, run, check, name)
 	if err != nil || n <= 1 {
 		return 0, err
@@ -1275,6 +1282,9 @@ func verifyOpenedBankID(ctx context.Context, run chromedpRun, id string) error {
 // reason as Import()'s open-bank click), after refusing duplicates, then
 // checks the opened bank is wantID (when known).
 func openUniqueBank(ctx context.Context, run chromedpRun, poll func(context.Context, string, time.Duration) (bool, error), check func(context.Context, string) (bool, error), name, wantID string) error {
+	if err := awaitSearchSettled(ctx, poll, name); err != nil {
+		return err
+	}
 	if err := ensureUniqueBankVia(ctx, run, check, name); err != nil {
 		return err
 	}
@@ -1288,9 +1298,38 @@ func openUniqueBank(ctx context.Context, run chromedpRun, poll func(context.Cont
 	return verifyOpenedBankID(ctx, run, wantID)
 }
 
-// ensureUniqueBank is ensureUniqueBankViaRun with the bankNameCount test hook.
+// errListNotConfirmed means the searched list could not be shown to be current
+// and complete, so name uniqueness cannot be decided from it.
+var errListNotConfirmed = errors.New("could not confirm the searched Banks list is current and complete (a full page of matches may hide further banks)")
+
+// awaitSearchSettled waits for the searched list to be the final, complete
+// result for name (bankSearchAppliedJS), so a count of exact-name rows can be
+// trusted: re-reading unchanged stale rows would not help, so a list that
+// never settles fails safely.
+func awaitSearchSettled(ctx context.Context, poll func(context.Context, string, time.Duration) (bool, error), name string) error {
+	ok, err := poll(ctx, bankSearchAppliedJS(strings.TrimSpace(name)), bankSearchSettledWait)
+	if err != nil {
+		return fmt.Errorf("check searched Banks list for %q: %w", name, err)
+	}
+	if !ok {
+		return fmt.Errorf("%w: %q", errListNotConfirmed, name)
+	}
+	return nil
+}
+
+// bankSearchSettledWait bounds awaitSearchSettled.
+const bankSearchSettledWait = 10 * time.Second
+
+// ensureUniqueBank is ensureUniqueBankViaRun with the bankNameCount test hook
+// (which replaces the settled check as well). In production it first requires
+// the searched list to be settled and complete.
 func (c ChromedpImporter) ensureUniqueBank(ctx context.Context, run chromedpRun, name string) error { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
 	if c.bankNameCount == nil {
+		if err := awaitSearchSettled(ctx, func(ctx context.Context, js string, d time.Duration) (bool, error) {
+			return c.evaluatePollBool(ctx, run, js, d)
+		}, name); err != nil {
+			return err
+		}
 		return ensureUniqueBankViaRun(ctx, run, name)
 	}
 	n, err := c.bankNameCount(ctx, name)
@@ -1670,11 +1709,28 @@ func renameBankUI(ctx context.Context, run chromedpRun, evalBool func(context.Co
 	if err := run(ctx, chromedp.Poll[chromedp.Void](dialogClosedJS, chromedp.WithPollingTimeout(15*time.Second))); err != nil {
 		return fmt.Errorf("save bank name: %w", err)
 	}
+	return reopenRenamedBank(ctx, run, pollCheck, clickCheck, banksURL, newTitle, bankID)
+}
+
+// errRenameUnverified marks a failure AFTER the rename was saved: the bank may
+// already carry its new title, so callers must not claim it is unchanged.
+var errRenameUnverified = errors.New("the rename was saved but could not be verified")
+
+// reopenRenamedBank reloads the list and reopens the bank under its new title,
+// after the rename was saved. Every error is wrapped in errRenameUnverified.
+func reopenRenamedBank(ctx context.Context, run chromedpRun, pollCheck func(context.Context, string, time.Duration) (bool, error), clickCheck func(context.Context, string) (bool, error), banksURL, newTitle, bankID string) error {
+	if err := reopenRenamedBankSteps(ctx, run, pollCheck, clickCheck, banksURL, newTitle, bankID); err != nil {
+		return fmt.Errorf("%w: reopen renamed Item Bank: %w", errRenameUnverified, err)
+	}
+	return nil
+}
+
+func reopenRenamedBankSteps(ctx context.Context, run chromedpRun, pollCheck func(context.Context, string, time.Duration) (bool, error), clickCheck func(context.Context, string) (bool, error), banksURL, newTitle, bankID string) error {
 	// WaitReady("body") alone confirms the document is ready, not that the
 	// React bank list has finished rendering; the poll below waits for that.
 	// Search for the new title for the same pagination reason as above.
 	if err := run(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body")), bankSearchTasks(newTitle)); err != nil {
-		return fmt.Errorf("reopen renamed Item Bank: %w", err)
+		return err
 	}
 	// Same "body-ready isn't React-ready" race Import()'s post-create-bank
 	// check guards against (see evaluatePollBool's use site there): this
@@ -1693,16 +1749,16 @@ func renameBankUI(ctx context.Context, run chromedpRun, evalBool func(context.Co
 	// budget for the same kind of Canvas-side latency.
 	visible, err := pollCheck(ctx, bankExistsJS(jsString(newTitle)), 30*time.Second)
 	if err != nil {
-		return fmt.Errorf("reopen renamed Item Bank: %w", err)
+		return err
 	}
 	if !visible {
-		return fmt.Errorf("reopen renamed Item Bank: %q not found in bank list", newTitle)
+		return fmt.Errorf("%q not found in bank list", newTitle)
 	}
 	// Exact match, not substring — same bank-name mismatch bug fixed at
 	// Import()'s open-bank click site: a substring match could reopen a
 	// different bank whose name merely contains newTitle as a prefix.
 	if err := openUniqueBank(ctx, run, pollCheck, clickCheck, newTitle, bankID); err != nil {
-		return fmt.Errorf("reopen renamed Item Bank: %w", err)
+		return err
 	}
 	return nil
 }
@@ -2291,9 +2347,13 @@ func bankSearchValueIsJS(term string) string {
 
 // bankSearchAppliedJS is true once the list shows the filtered results for
 // term: the search input holds term AND either Canvas's "No Results Found"
-// empty state is shown (see bankNoResultsJS), or at least one body row exists and every body row's
-// name button contains term (case-insensitively). Right after typing, the
-// list can still show the old, unfiltered page, which this rejects. Body rows
+// empty state is shown (see bankNoResultsJS), or at least one and fewer than a
+// full page (50) of body rows exist and every row's name button contains term
+// (case-insensitively). Right after typing, the list can still show the old,
+// unfiltered page, which this rejects; a full page of matches is rejected too,
+// since matches may continue on later pages and uniqueness cannot be decided
+// from it (a stale first page whose rows all happen to contain the term looks
+// just like that). Body rows
 // are scoped like bankRowButtonFinderJS (outside thead, not the header row).
 func bankSearchAppliedJS(term string) string {
 	return `(() => {
@@ -2306,7 +2366,7 @@ func bankSearchAppliedJS(term string) string {
 			.map(tr => tr.querySelector('button'))
 			.filter(Boolean);
 		const q = ` + jsString(term) + `.toLowerCase();
-		return names.length > 0 && names.every(b => b.innerText.toLowerCase().includes(q));
+		return names.length > 0 && names.length < ` + bankListPageSizeStr + ` && names.every(b => b.innerText.toLowerCase().includes(q));
 	})()`
 }
 
@@ -2402,13 +2462,21 @@ func bankSearchTasks(name string) chromedp.Action[chromedp.Void] {
 			if !isTimeoutLike(err) || ctx.Err() != nil {
 				return fail(err)
 			}
-			// No search box. Fall back to the unfiltered list only on positive
-			// evidence that it is a single page; otherwise keep waiting, then
-			// fail rather than risk a bank sitting on a page never read.
-			if _, singleErr := chromedp.Poll[chromedp.Void](bankSingleListPageJS, chromedp.WithPollingTimeout(bankSearchNoBoxTimeout))(ctx, t); singleErr != nil {
-				return fail(fmt.Errorf("search box not found and the list is not confirmed to be a single page: %w", singleErr))
+			// Not found yet. Keep waiting for EITHER the box (it can appear
+			// late, even with a full page rendered) OR positive evidence that
+			// the unfiltered list is a single page; fail rather than risk a
+			// bank sitting on a page never read.
+			either := `(` + markBankSearchInputJS() + `) || (` + bankSingleListPageJS + `)`
+			if _, waitErr := chromedp.Poll[chromedp.Void](either, chromedp.WithPollingTimeout(bankSearchNoBoxTimeout))(ctx, t); waitErr != nil {
+				return fail(fmt.Errorf("search box not found and the list is not confirmed to be a single page: %w", waitErr))
 			}
-			return chromedp.Void{}, nil
+			hasBox, evalErr := chromedp.Evaluate[bool](`Boolean(document.querySelector('`+bankSearchSelector+`'))`)(ctx, t)
+			if evalErr != nil {
+				return fail(evalErr)
+			}
+			if !hasBox {
+				return chromedp.Void{}, nil
+			}
 		}
 		current, err := chromedp.Evaluate[int](bankSearchValueLenJS())(ctx, t)
 		if err != nil {

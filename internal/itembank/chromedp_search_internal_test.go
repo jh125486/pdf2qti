@@ -171,6 +171,7 @@ type fixtureBank struct {
 type bankFixtureOpts struct {
 	noSearchBox bool // zero-bank course: no search input rendered
 	renderDelay int  // ms before a search re-renders the list (the old list stays meanwhile)
+	lateBox     int  // ms before the search box is added to the page (0: present from the start)
 }
 
 // bankFixturePage models the Canvas Banks page: banks sorted ascending, only
@@ -181,7 +182,7 @@ type bankFixtureOpts struct {
 func bankFixturePage(banks []fixtureBank, o bankFixtureOpts) string {
 	data, _ := json.Marshal(banks)
 	search := `<label for="s">Bank</label><input id="s" type="text" placeholder="Search Banks">`
-	if o.noSearchBox {
+	if o.noSearchBox || o.lateBox > 0 {
 		search = ""
 	}
 	return `<!doctype html><html><body>` + search + `
@@ -207,11 +208,18 @@ function render(list) {
 }
 render(all.slice(0, 50));
 document.getElementById('none').hidden = true;
+function wire(box) {
+  box.addEventListener('input', e => {
+    const q = e.target.value.toLowerCase();
+    setTimeout(() => render(all.filter(n => n.name.toLowerCase().includes(q)).slice(0, 50)), ` + fmt.Sprint(o.renderDelay) + `);
+  });
+}
 const box = document.getElementById('s');
-if (box) box.addEventListener('input', e => {
-  const q = e.target.value.toLowerCase();
-  setTimeout(() => render(all.filter(n => n.name.toLowerCase().includes(q)).slice(0, 50)), ` + fmt.Sprint(o.renderDelay) + `);
-});
+if (box) wire(box);
+if (` + fmt.Sprint(o.lateBox) + ` > 0) setTimeout(() => {
+  document.body.insertAdjacentHTML('afterbegin', '<label for="s">Bank</label><input id="s" type="text" placeholder="Search Banks">');
+  wire(document.getElementById('s'));
+}, ` + fmt.Sprint(o.lateBox) + `);
 </script></body></html>`
 }
 
@@ -251,6 +259,7 @@ func TestBankSearchTasks_Chrome(t *testing.T) {
 		{name: "exact match only: Chapter 1 is not Chapter 12", opts: delayed, banks: banks, search: "ABS Chapter 1", lookup: "ABS Chapter 1", wantExists: false},
 		{name: "exact match: Chapter 12 found", opts: delayed, banks: banks, search: "ABS Chapter 12", lookup: "ABS Chapter 12", wantExists: true},
 		{name: "no results shows the no-results state", opts: delayed, banks: banks, search: "No Such Bank", lookup: "No Such Bank", wantExists: false},
+		{name: "search box appears late (after the locate wait) on a full page", opts: bankFixtureOpts{lateBox: 12000, renderDelay: 200}, banks: banks, search: "ZZ TEST Bank", lookup: "ZZ TEST Bank", wantExists: true},
 		{name: "no search box, one short page: unfiltered list is used", opts: bankFixtureOpts{noSearchBox: true}, banks: []fixtureBank{{"Only Bank", "2"}}, search: "Only Bank", lookup: "Only Bank", wantExists: true},
 		{name: "no search box, full first page: error rather than guess", opts: bankFixtureOpts{noSearchBox: true}, banks: banks, search: "ZZ TEST Bank", lookup: "ZZ TEST Bank", wantErr: "not confirmed to be a single page"},
 	} {
@@ -554,5 +563,107 @@ func TestChromedpImporterImport_RenameAmbiguousSaysImportSucceeded(t *testing.T)
 	}
 	if strings.Contains(err.Error(), "delete") {
 		t.Errorf("Import() error = %q, must not suggest deleting banks", err)
+	}
+}
+
+// TestChromedpImporterEnsureUniqueBank_Chrome_StalePage: an exact-name bank on
+// page 1 whose first page is entirely made of matches of the term, plus an
+// identically named bank on page 2, with search results that arrive late. A
+// uniqueness count taken from the stale (or any full) first page would see one
+// bank and open it silently, so the check must fail safely instead of
+// reporting the bank unique. A search that does settle on fewer than a page of
+// rows still finds the duplicate.
+func TestChromedpImporterEnsureUniqueBank_Chrome_StalePage(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	full := make([]fixtureBank, 0, 51)
+	full = append(full, fixtureBank{"ZZ Dup", "1"})
+	for i := range 49 {
+		full = append(full, fixtureBank{fmt.Sprintf("ZZ Dup %02d", i), "1"})
+	}
+	full = append(full, fixtureBank{"ZZ Dup", "2"}) // page 2
+	short := []fixtureBank{{"ZZ Dup", "1"}, {"ZZ Dup 1", "1"}, {"ZZ Dup", "2"}}
+	for _, tt := range []struct {
+		name    string
+		banks   []fixtureBank
+		wantErr string
+	}{
+		{name: "full page of matches hides the duplicate: refused", banks: full, wantErr: "could not confirm the searched Banks list"},
+		{name: "settled short result list shows the duplicate", banks: short, wantErr: `ambiguous: 2 banks named "ZZ Dup"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newTab(t, browserCtx)
+			banksURL := fixtureURL(srv, "/courses/7/banks", bankFixturePage(tt.banks, bankFixtureOpts{renderDelay: 1500}))
+			if err := chromedp.Do(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body")), bankSearchTasks("ZZ Dup")); err != nil {
+				t.Fatalf("search: %v", err)
+			}
+			err := ChromedpImporter{}.ensureUniqueBank(ctx, chromedp.Do, "ZZ Dup")
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("ensureUniqueBank() error = %v, want it to contain %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestRenameBankUI_Chrome_FailureAfterSaveIsUnverified: a failure after the
+// new title was saved (here another bank already carries it, so reopening is
+// ambiguous) is reported as an unverified rename, never as "not renamed".
+func TestRenameBankUI_Chrome_FailureAfterSaveIsUnverified(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	ctx := newTab(t, browserCtx)
+	banksURL := fixtureURL(srv, "/courses/7/banks", renameFixturePage(t.Name(), []renameFixtureBank{{"1", "X"}, {"2", "T"}}))
+	if err := chromedp.Do(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body"))); err != nil {
+		t.Fatalf("navigate fixture: %v", err)
+	}
+	err := renameBankUI(ctx, chromedp.Do, nil, banksURL, "T", "X", "2")
+	if err == nil || !errors.Is(err, errRenameUnverified) || !errors.Is(err, errAmbiguousBank) {
+		t.Fatalf("renameBankUI() error = %v, want errRenameUnverified wrapping the ambiguity", err)
+	}
+	var saved []renameFixtureBank
+	if err := chromedp.Do(ctx, evaluateInto(`window.banksState()`, &saved)); err != nil {
+		t.Fatalf("read saved banks: %v", err)
+	}
+	if len(saved) != 2 || saved[1].Name != "X" {
+		t.Fatalf("saved banks = %v, want bank 2 already titled X (the rename was saved)", saved)
+	}
+}
+
+// TestChromedpImporterImport_RenameUnverifiedDoesNotClaimOldTitle: the import
+// error after a saved-but-unverified rename must not say the bank is still
+// titled with the old name or was not renamed.
+func TestChromedpImporterImport_RenameUnverifiedDoesNotClaimOldTitle(t *testing.T) {
+	t.Parallel()
+	importer := ChromedpImporter{
+		run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
+		findBank:      func(context.Context, string) (bool, error) { return true, nil },
+		bankNameCount: oneBankNamed,
+		evalBool:      func(context.Context, string) (bool, error) { return true, nil },
+		bankItemCount: func(context.Context) (int, error) { return 0, nil },
+		bankTitle:     func(context.Context) (string, error) { return "T", nil },
+		location:      func(context.Context) (string, error) { return "https://canvas.example.edu/courses/7/banks/42", nil },
+		renameBank: func(context.Context, string, string) error {
+			return fmt.Errorf("%w: %w", errRenameUnverified, newAmbiguousBankErr(2, "X"))
+		},
+	}
+	_, err := importer.Import(t.Context(), &Request{
+		BaseURL: "https://canvas.example.edu", BrowserURL: "http://127.0.0.1:9222", CourseID: "7",
+		BankName: "X", ExpectedBankName: "T", Package: "quiz.zip", OnExisting: ExistingAppend,
+	})
+	if err == nil {
+		t.Fatal("Import() error = nil, want the rename failure")
+	}
+	for _, want := range []string{"the import succeeded", "banks/42", "could not be verified"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Import() error = %q, want it to contain %q", err, want)
+		}
+	}
+	for _, bad := range []string{"still titled", "was not renamed", "not renamed"} {
+		if strings.Contains(err.Error(), bad) {
+			t.Errorf("Import() error = %q, must not contain %q", err, bad)
+		}
 	}
 }

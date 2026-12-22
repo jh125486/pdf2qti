@@ -328,9 +328,24 @@ and the name-based row helpers would use the first in the DOM.
   rename it reopens the bank under its new title and checks the id again
   (`verifyOpenedBankID`), so a wrong-bank rename is reported, not silent.
 - Only when the importer's own bank cannot be identified does the rename fail
-  with the ambiguity error. `Import()` then says the import succeeded, names
-  the bank id and URL (still titled T) and that it was not renamed; nothing is
-  deleted or guessed.
+  with the ambiguity error, and what `Import()` may claim depends on the stage:
+  - Before the new title was saved (selecting the bank to edit, the dialog):
+    the import succeeded, the bank (id and URL) is still titled T and was not
+    renamed. Nothing is deleted or guessed.
+  - After the new title was saved (reloading the list and reopening the bank
+    under it, e.g. because another bank already carries that name): the error
+    wraps `errRenameUnverified` and says the import succeeded and the rename
+    could not be verified, giving the bank id and URL and asking the user to
+    check its title in Canvas. It never says the bank is still titled T.
+- Uniqueness is only decided from a searched list known to be current and
+  complete (`awaitSearchSettled`). A stale or full first page cannot show a
+  duplicate that sits on page 2, so the "applied" predicate
+  (`bankSearchAppliedJS`) accepts only the no-results state or a result list of
+  fewer than a page (50) of rows that all contain the term; a full page of
+  matches never settles, and the uniqueness check then fails safely with
+  "could not confirm the searched Banks list is current and complete" rather
+  than counting the visible rows. A settled shorter list does show the
+  duplicate and gives the ambiguity error.
 
 Names with odd whitespace: the list's rendered text collapses runs of
 whitespace, so a name containing them could never match its own row.
@@ -339,14 +354,16 @@ whitespace or non-space whitespace (`NormalizeBankName`); the package title
 (`ExpectedBankName`) and the title read back from the page are both collapsed
 the same way before they are compared.
 
-No search box (a course with zero banks may render none): the unfiltered list
-is used only on positive evidence that it is a single page, namely the Banks
-table (the table whose header has the Name and Questions columns, not skeleton
-rows or other tables) has rendered with fewer than 50 rows (the page size), or
-the page shows an explicit empty state (`bankSingleListPageJS`; the empty-state
-wording, including the typographic apostrophe, is a guess, since the real one
-has not been seen). Otherwise the search keeps waiting for the box, up to 10s
-plus 30s, and then fails.
+No search box yet (a course with zero banks may render none, or it can appear
+late): after the 10s locate wait the search keeps waiting, up to 30s more, for
+EITHER the box (then it continues with typing, even though a full page of rows
+is already rendered) OR positive evidence that the unfiltered list is a single
+page: the Banks table (the table whose header has the Name and Questions
+columns, not skeleton rows or other tables) has rendered with fewer than 50
+rows (the page size), or the page shows an explicit empty state
+(`bankSingleListPageJS`; the empty-state wording, including the typographic
+apostrophe, is a guess, since the real one has not been seen). If neither is
+established it fails.
 
 Timing: the search adds typically a few seconds per list visit; the worst case
 is 40s (10s locate + 10s typed value + 20s results, or 10s + 30s without a
