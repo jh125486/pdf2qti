@@ -59,7 +59,8 @@ func (o *Objective) UnmarshalJSON(data []byte) error {
 // Slide is a single content slide's title and body, one per major section.
 type Slide struct {
 	Title   string   `json:"title"`
-	Content string   `json:"content"`           // newline-separated bullet lines; empty for a diagram slide
+	Content string   `json:"content"`           // newline-separated bullet lines (a "N. " prefix marks a numbered item); empty for a diagram slide
+	Code    string   `json:"code,omitempty"`    // fenced code block(s) rendered in a monospace box beneath the bullets; blocks are separated by a blank line
 	Tag     string   `json:"tag,omitempty"`     // chapter tag (or "summary") from the proto-deck's meta marker
 	Diagram *Diagram `json:"diagram,omitempty"` // non-nil iff this slide renders a Mermaid diagram instead of bullets
 }
