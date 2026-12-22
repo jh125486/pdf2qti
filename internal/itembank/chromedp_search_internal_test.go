@@ -1,0 +1,558 @@
+// Whitebox tests cover the Banks-page search: pure name selection, the Import
+// decision logic around a bank on a later list page, and the real search
+// action plus the callers that depend on it (pollBankItemCount,
+// recoverStuckImport) against a paginated fixture in a real headless browser
+// (skipped when no Chrome-family binary is installed). renameBankUI's search
+// calls are covered with a recording runner, since its dialog flow has no
+// fixture.
+package itembank
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/chromedp/chromedp"
+)
+
+func TestBankSearchTerms_Table(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name  string
+		names []string
+		want  []string
+	}{
+		{name: "none", names: nil, want: nil},
+		{name: "single", names: []string{"Bank"}, want: []string{"Bank"}},
+		{name: "trimmed", names: []string{"  Bank \n"}, want: []string{"Bank"}},
+		{name: "blank dropped", names: []string{"", "  ", "Bank"}, want: []string{"Bank"}},
+		{name: "order kept", names: []string{"Bank", "Renamed"}, want: []string{"Bank", "Renamed"}},
+		{name: "duplicates dropped", names: []string{"Bank", "Renamed", " Bank"}, want: []string{"Bank", "Renamed"}},
+		{name: "prefix names stay distinct", names: []string{"ABS Chapter 1", "ABS Chapter 12"}, want: []string{"ABS Chapter 1", "ABS Chapter 12"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := bankSearchTerms(tt.names...); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("bankSearchTerms(%q) = %q, want %q", tt.names, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBankSearchName_Table(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name           string
+		bank, expected string
+		visit          int
+		want           string
+	}{
+		{name: "first visit searches the requested name", bank: "Bank", expected: "Renamed", visit: 0, want: "Bank"},
+		{name: "second visit alternates to the other name", bank: "Bank", expected: "Renamed", visit: 1, want: "Renamed"},
+		{name: "third visit wraps around", bank: "Bank", expected: "Renamed", visit: 2, want: "Bank"},
+		{name: "single name never alternates", bank: "Bank", visit: 3, want: "Bank"},
+		{name: "same names collapse", bank: "Bank", expected: "Bank", visit: 1, want: "Bank"},
+		{name: "no names", visit: 0, want: ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := bankSearchName(tt.bank, tt.expected, tt.visit); got != tt.want {
+				t.Fatalf("bankSearchName(%q, %q, %d) = %q, want %q", tt.bank, tt.expected, tt.visit, got, tt.want)
+			}
+		})
+	}
+}
+
+// searchActionCode identifies bankSearchTasks' func literal, so a recording
+// runner can tell the search action apart from the other actions in a run call.
+var searchActionCode = reflect.ValueOf(bankSearchTasks("x")).Pointer()
+
+func isSearchAction(a chromedp.Action[chromedp.Void]) bool {
+	return reflect.ValueOf(a).Pointer() == searchActionCode
+}
+
+// TestChromedpImporterImport_BankSearch pins the decision logic around the
+// search (findBank is mocked, so the page-2 behaviour itself is covered by the
+// Chrome fixtures below): an existing bank is not re-created, the default fail
+// policy reports it as existing, identically named banks are refused rather
+// than guessed between, and every fresh navigation to the Banks list carries a
+// search in the same run call (the post-create visibility check searches
+// again, since navigating discards the filter).
+func TestChromedpImporterImport_BankSearch(t *testing.T) {
+	t.Parallel()
+	wantCreateDialogJS := clickTextJS(buttonOrLinkTags, "Create Bank", false)
+	for _, tt := range []struct {
+		name         string
+		found        bool
+		nameCount    int
+		onExisting   Existing
+		wantErr      string
+		wantSearches int // navigations that carried a search action
+		wantCreate   bool
+	}{
+		{name: "existing bank, append: one searched navigation, no create", found: true, nameCount: 1, onExisting: ExistingAppend, wantSearches: 1},
+		{name: "existing bank, fail policy: reports it exists", found: true, nameCount: 1, onExisting: ExistingFail, wantErr: `item bank "Bank" already exists`, wantSearches: 1},
+		{name: "two identically named banks: ambiguous, nothing imported", found: true, nameCount: 2, onExisting: ExistingAppend, wantErr: `ambiguous: 2 banks named "Bank"`, wantSearches: 1},
+		{name: "absent bank: created, then searched for again", found: false, onExisting: ExistingFail, wantSearches: 2, wantCreate: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			searches := 0
+			created := false
+			importer := ChromedpImporter{
+				run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
+					if len(actions) == 3 && isSearchAction(actions[2]) {
+						searches++
+					}
+					return nil
+				},
+				findBank:      func(_ context.Context, name string) (bool, error) { return tt.found, nil },
+				bankNameCount: func(context.Context, string) (int, error) { return tt.nameCount, nil },
+				evalBool: func(_ context.Context, js string) (bool, error) {
+					if js == wantCreateDialogJS {
+						created = true
+					}
+					return true, nil
+				},
+				location:      func(context.Context) (string, error) { return "https://canvas.example.edu/courses/7/banks/42", nil },
+				bankItemCount: func(context.Context) (int, error) { return 0, nil },
+			}
+			_, err := importer.Import(t.Context(), &Request{
+				BaseURL: "https://canvas.example.edu", BrowserURL: "http://127.0.0.1:9222", CourseID: "7",
+				BankName: "Bank", Package: "quiz.zip", OnExisting: tt.onExisting,
+			})
+			if tt.wantErr == "" && err != nil {
+				t.Fatalf("Import() error = %v", err)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("Import() error = %v, want %q", err, tt.wantErr)
+			}
+			if searches != tt.wantSearches {
+				t.Errorf("navigations with a search = %d, want %d", searches, tt.wantSearches)
+			}
+			if created != tt.wantCreate {
+				t.Errorf("create-bank dialog opened = %v, want %v", created, tt.wantCreate)
+			}
+		})
+	}
+}
+
+// TestRenameBankUI_SearchesBothTitles checks renameBankUI's two list visits
+// (looking up the old title, then reopening the new one) each carry a search.
+func TestRenameBankUI_SearchesBothTitles(t *testing.T) {
+	t.Parallel()
+	searches := 0
+	run := func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
+		if len(actions) == 3 && isSearchAction(actions[2]) {
+			searches++
+		}
+		return nil
+	}
+	evalBool := func(context.Context, string) (bool, error) { return true, nil }
+	if err := renameBankUI(t.Context(), run, evalBool, "https://canvas.example.edu/courses/7/banks", "Old Name", "New Name", ""); err != nil {
+		t.Fatalf("renameBankUI() error = %v", err)
+	}
+	if searches != 2 {
+		t.Fatalf("renameBankUI() list visits with a search = %d, want 2", searches)
+	}
+}
+
+type fixtureBank struct {
+	Name  string `json:"name"`
+	Count string `json:"count"`
+}
+
+// bankFixtureOpts shapes the Canvas-like Banks page the fixture serves.
+type bankFixtureOpts struct {
+	noSearchBox bool // zero-bank course: no search input rendered
+	renderDelay int  // ms before a search re-renders the list (the old list stays meanwhile)
+}
+
+// bankFixturePage models the Canvas Banks page: banks sorted ascending, only
+// the first 50 rendered unfiltered ("page 1"), and a "Search Banks" box that
+// re-renders asynchronously with every substring match, or "No search results
+// found". Clicking a bank's name routes to /banks/42 and shows an Actions
+// button, like the real list.
+func bankFixturePage(banks []fixtureBank, o bankFixtureOpts) string {
+	data, _ := json.Marshal(banks)
+	search := `<label for="s">Bank</label><input id="s" type="text" placeholder="Search Banks">`
+	if o.noSearchBox {
+		search = ""
+	}
+	return `<!doctype html><html><body>` + search + `
+<div id="none" hidden><h2>No Results Found</h2><p>Your filter is set to "Courses" which will narrow what you can search for. Try adjusting the filter to "Shared with Me"</p></div>
+<table><thead><tr><th>Name</th><th>Updated</th><th>Questions</th></tr></thead><tbody id="rows"></tbody></table>` + `
+<script>
+const all = ` + string(data) + `;
+const rows = document.getElementById('rows');
+function open() {
+  history.pushState({}, '', '/courses/7/banks/42');
+  const b = document.createElement('button'); b.setAttribute('aria-haspopup', 'true'); b.textContent = 'Actions'; document.body.appendChild(b);
+}
+function render(list) {
+  rows.innerHTML = '';
+  list.forEach(n => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td><button>' + n.name + '</button></td><td>Jan 1</td><td>' + n.count + '</td>';
+    tr.querySelector('button').onclick = open;
+    rows.appendChild(tr);
+  });
+  document.getElementById('none').hidden = list.length > 0;
+  document.getElementById('none').style.display = list.length > 0 ? 'none' : 'block';
+}
+render(all.slice(0, 50));
+document.getElementById('none').hidden = true;
+const box = document.getElementById('s');
+if (box) box.addEventListener('input', e => {
+  const q = e.target.value.toLowerCase();
+  setTimeout(() => render(all.filter(n => n.name.toLowerCase().includes(q)).slice(0, 50)), ` + fmt.Sprint(o.renderDelay) + `);
+});
+</script></body></html>`
+}
+
+// laterPageBanks is 55 filler banks sorted before the given extra banks, so
+// the extras land on page 2 of the unfiltered list.
+func laterPageBanks(extra ...fixtureBank) []fixtureBank {
+	banks := make([]fixtureBank, 0, 55+len(extra))
+	for i := range 55 {
+		banks = append(banks, fixtureBank{Name: fmt.Sprintf("AA Filler %02d", i), Count: "1"})
+	}
+	return append(banks, extra...)
+}
+
+// TestBankSearchTasks_Chrome runs the real search action against the
+// paginated fixture, asserting the result with ONE evaluation right after the
+// action returns (no polling), which proves the action waited for the
+// filtered list rather than returning on the stale first page. The "full first
+// page, no search box" case takes about 40s: the 10s box wait plus the 30s
+// single-page-evidence wait are the action's real timeouts.
+func TestBankSearchTasks_Chrome(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	banks := laterPageBanks(fixtureBank{"ABS Chapter 12", "4"}, fixtureBank{"ZZ TEST Bank", "3"})
+	delayed := bankFixtureOpts{renderDelay: 400}
+	for _, tt := range []struct {
+		name       string
+		opts       bankFixtureOpts
+		banks      []fixtureBank
+		search     string // "" means no search action
+		lookup     string
+		wantExists bool
+		wantErr    string // substring; "" means the action must succeed
+	}{
+		{name: "unfiltered page 1 hides a page-2 bank", opts: delayed, banks: banks, lookup: "ZZ TEST Bank", wantExists: false},
+		{name: "search finds the page-2 bank", opts: delayed, banks: banks, search: "ZZ TEST Bank", lookup: "ZZ TEST Bank", wantExists: true},
+		{name: "exact match only: Chapter 1 is not Chapter 12", opts: delayed, banks: banks, search: "ABS Chapter 1", lookup: "ABS Chapter 1", wantExists: false},
+		{name: "exact match: Chapter 12 found", opts: delayed, banks: banks, search: "ABS Chapter 12", lookup: "ABS Chapter 12", wantExists: true},
+		{name: "no results shows the no-results state", opts: delayed, banks: banks, search: "No Such Bank", lookup: "No Such Bank", wantExists: false},
+		{name: "no search box, one short page: unfiltered list is used", opts: bankFixtureOpts{noSearchBox: true}, banks: []fixtureBank{{"Only Bank", "2"}}, search: "Only Bank", lookup: "Only Bank", wantExists: true},
+		{name: "no search box, full first page: error rather than guess", opts: bankFixtureOpts{noSearchBox: true}, banks: banks, search: "ZZ TEST Bank", lookup: "ZZ TEST Bank", wantErr: "not confirmed to be a single page"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newTab(t, browserCtx)
+			actions := []chromedp.Action[chromedp.Void]{
+				chromedp.Navigate(fixtureURL(srv, "/courses/7/banks", bankFixturePage(tt.banks, tt.opts))),
+				chromedp.WaitReady(chromedp.CSS("body")),
+			}
+			if tt.search != "" {
+				actions = append(actions, bankSearchTasks(tt.search))
+			}
+			err := chromedp.Do(ctx, actions...)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("search action error = %v, want it to contain %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("search action error = %v", err)
+			}
+			var exists bool
+			if err := chromedp.Do(ctx, evaluateInto(bankExistsJS(jsString(tt.lookup)), &exists)); err != nil {
+				t.Fatalf("evaluate bankExistsJS: %v", err)
+			}
+			if exists != tt.wantExists {
+				t.Fatalf("bank %q visible right after the search = %v, want %v", tt.lookup, exists, tt.wantExists)
+			}
+		})
+	}
+}
+
+// TestPollBankItemCount_Chrome_BankOnLaterPage drives the real
+// pollBankItemCount: a bank on page 2 is only readable because the attempt
+// searches, and a different bank still listed under the pre-rename title (with
+// a matching count) must never be reported as the bank's count. The count poll
+// timeout is shortened, since a never-matching count burns it three times.
+func TestPollBankItemCount_Chrome_BankOnLaterPage(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	for _, tt := range []struct {
+		name    string
+		banks   []fixtureBank
+		primary string
+		want    int
+		wantErr string // substring; "" means success
+	}{
+		{name: "bank on page 2", banks: laterPageBanks(fixtureBank{"ZZ Target", "76"}), primary: "ZZ Target", want: 76},
+		{name: "stray bank under the pre-rename name with a matching count, real bank lagging", banks: laterPageBanks(fixtureBank{"ZZ Renamed", "76"}, fixtureBank{"ZZ Target", "70"}), primary: "ZZ Target", want: 76, wantErr: "waiting for function failed: timeout"},
+		{name: "identically named banks are ambiguous", banks: laterPageBanks(fixtureBank{"ZZ Target", "76"}, fixtureBank{"ZZ Target", "76"}), primary: "ZZ Target", want: 76, wantErr: `ambiguous: 2 banks named "ZZ Target"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newTab(t, browserCtx)
+			banksURL := fixtureURL(srv, "/courses/7/banks", bankFixturePage(tt.banks, bankFixtureOpts{renderDelay: 300}))
+			// Start the tab (as Import() has by this point): a derived
+			// per-attempt context that first starts the target would close it
+			// when cancelled.
+			if err := chromedp.Do(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body"))); err != nil {
+				t.Fatalf("navigate fixture: %v", err)
+			}
+			got, err := ChromedpImporter{countPollTimeout: 2 * time.Second}.pollBankItemCount(ctx, chromedp.Do, banksURL, tt.primary, tt.want)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("pollBankItemCount() = %d, %v; want an error containing %q", got, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("pollBankItemCount() error = %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("pollBankItemCount() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestEnsureUniqueBankViaRun_Chrome counts exact-name matches in the real
+// list: a name used twice is refused, and a name that merely prefixes another
+// bank's title is not a duplicate.
+func TestEnsureUniqueBankViaRun_Chrome(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	banks := []fixtureBank{{"Dup", "1"}, {"Dup", "2"}, {"Solo", "3"}, {"Solo 2", "4"}}
+	for _, tt := range []struct {
+		name    string
+		bank    string
+		wantErr string
+	}{
+		{name: "duplicate names", bank: "Dup", wantErr: `ambiguous: 2 banks named "Dup"`},
+		{name: "unique name that prefixes another", bank: "Solo"},
+		{name: "absent name", bank: "Nope"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newTab(t, browserCtx)
+			if err := chromedp.Do(ctx, chromedp.Navigate(fixtureURL(srv, "/courses/7/banks", bankFixturePage(banks, bankFixtureOpts{}))), chromedp.WaitReady(chromedp.CSS("body"))); err != nil {
+				t.Fatalf("navigate fixture: %v", err)
+			}
+			err := ensureUniqueBankViaRun(ctx, chromedp.Do, tt.bank)
+			if tt.wantErr == "" && err != nil {
+				t.Fatalf("ensureUniqueBankViaRun(%q) error = %v", tt.bank, err)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("ensureUniqueBankViaRun(%q) error = %v, want %q", tt.bank, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestRenameBankUI_Chrome_DuplicateTitles: renaming a bank whose old title is
+// shared by two banks is refused before any dialog opens.
+func TestRenameBankUI_Chrome_DuplicateTitles(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	ctx := newTab(t, browserCtx)
+	banksURL := fixtureURL(srv, "/courses/7/banks", bankFixturePage([]fixtureBank{{"Old Name", "1"}, {"Old Name", "2"}}, bankFixtureOpts{}))
+	if err := chromedp.Do(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body"))); err != nil {
+		t.Fatalf("navigate fixture: %v", err)
+	}
+	err := renameBankUI(ctx, chromedp.Do, nil, banksURL, "Old Name", "New Name", "")
+	if err == nil || !errors.Is(err, errAmbiguousBank) || !strings.Contains(err.Error(), `ambiguous: 2 banks named "Old Name"`) {
+		t.Fatalf("renameBankUI() error = %v, want an ambiguity error", err)
+	}
+}
+
+// TestRecoverStuckImport_BankOnLaterPage_Chrome drives the real
+// recoverStuckImport against a bank on page 2, including one listed under the
+// pre-rename name (the recovery re-navigates and searches the other name when
+// the row is missing).
+func TestRecoverStuckImport_BankOnLaterPage_Chrome(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	for _, tt := range []struct {
+		name              string
+		banks             []fixtureBank
+		primary, fallback string
+		baseline          int
+		want              bool
+	}{
+		{name: "count grew past baseline", banks: laterPageBanks(fixtureBank{"ZZ Target", "76"}), primary: "ZZ Target", baseline: 3, want: true},
+		{name: "count did not grow", banks: laterPageBanks(fixtureBank{"ZZ Target", "3"}), primary: "ZZ Target", baseline: 3, want: false},
+		{name: "listed under the pre-rename name", banks: laterPageBanks(fixtureBank{"ZZ Renamed", "76"}), primary: "ZZ Target", fallback: "ZZ Renamed", baseline: 3, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newTab(t, browserCtx)
+			banksURL := fixtureURL(srv, "/courses/7/banks", bankFixturePage(tt.banks, bankFixtureOpts{renderDelay: 300}))
+			if err := chromedp.Do(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body"))); err != nil {
+				t.Fatalf("navigate fixture: %v", err)
+			}
+			if got := (ChromedpImporter{}).recoverStuckImport(ctx, chromedp.Do, banksURL, tt.primary, tt.fallback, tt.baseline); got != tt.want {
+				t.Fatalf("recoverStuckImport() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// renameFixturePage models the Banks list with working rename: rows carry an
+// id, clicking a name routes to /courses/7/banks/<id>, "Edit bank <name>" opens
+// a dialog with the name in an input and a "Save Changes" button, and the
+// names persist in localStorage (under key) across the fresh navigations the
+// importer makes. window.banksState() returns the saved list.
+func renameFixturePage(key string, banks []renameFixtureBank) string {
+	data, _ := json.Marshal(banks)
+	return `<!doctype html><html><body>
+<label for="s">Bank</label><input id="s" type="text" placeholder="Search Banks">
+<table><thead><tr><th>Name</th><th>Updated</th><th>Questions</th><th></th></tr></thead><tbody id="rows"></tbody></table>
+<script>
+const KEY = ` + jsString(key) + `;
+if (!localStorage.getItem(KEY)) localStorage.setItem(KEY, JSON.stringify(` + string(data) + `));
+const state = () => JSON.parse(localStorage.getItem(KEY));
+window.banksState = state;
+const rows = document.getElementById('rows');
+let filter = '';
+function openBank(id) {
+  history.pushState({}, '', '/courses/7/banks/' + id);
+  const b = document.createElement('button'); b.setAttribute('aria-haspopup', 'true'); b.textContent = 'Actions'; document.body.appendChild(b);
+}
+function edit(bank) {
+  const d = document.createElement('div'); d.setAttribute('role', 'dialog');
+  d.innerHTML = '<input type="text"><button>Save Changes</button>';
+  d.querySelector('input').value = bank.name;
+  d.querySelector('button').onclick = () => {
+    const name = d.querySelector('input').value;
+    localStorage.setItem(KEY, JSON.stringify(state().map(x => x.id === bank.id ? Object.assign({}, x, {name}) : x)));
+    d.remove(); render();
+  };
+  document.body.appendChild(d);
+}
+function render() {
+  rows.innerHTML = '';
+  state().filter(b => b.name.toLowerCase().includes(filter)).forEach(b => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td><button class="n"></button></td><td>Jan 1</td><td>3</td><td><button class="e"></button></td>';
+    tr.querySelector('.n').textContent = b.name;
+    tr.querySelector('.e').textContent = 'Edit bank ' + b.name;
+    tr.querySelector('.n').onclick = () => openBank(b.id);
+    tr.querySelector('.e').onclick = () => edit(b);
+    rows.appendChild(tr);
+  });
+}
+render();
+document.getElementById('s').addEventListener('input', e => { filter = e.target.value.toLowerCase(); setTimeout(render, 150); });
+</script></body></html>`
+}
+
+type renameFixtureBank struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// TestRenameBankUI_Chrome_DuplicateTitleBySavedID covers the normal first-run
+// case: another bank already carries the package's title T, so after the
+// import two banks are named T. The importer knows its own bank by id, so it
+// must rename exactly that one (whichever row it is), and fail with the
+// ambiguity error only when its bank cannot be identified.
+func TestRenameBankUI_Chrome_DuplicateTitleBySavedID(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	for _, tt := range []struct {
+		name    string
+		banks   []renameFixtureBank
+		bankID  string
+		wantErr string // substring; "" means success
+		want    map[string]string
+	}{
+		{name: "imported bank is the second duplicate", banks: []renameFixtureBank{{"1", "T"}, {"2", "T"}}, bankID: "2", want: map[string]string{"1": "T", "2": "X"}},
+		{name: "imported bank is the first duplicate", banks: []renameFixtureBank{{"2", "T"}, {"1", "T"}}, bankID: "2", want: map[string]string{"1": "T", "2": "X"}},
+		{name: "three duplicates, imported bank in the middle", banks: []renameFixtureBank{{"1", "T"}, {"5", "T"}, {"9", "T"}}, bankID: "5", want: map[string]string{"1": "T", "5": "X", "9": "T"}},
+		{name: "unique title renames without identifying by id", banks: []renameFixtureBank{{"2", "T"}, {"1", "Other"}}, bankID: "2", want: map[string]string{"1": "Other", "2": "X"}},
+		{name: "unknown bank id: ambiguous, nothing renamed", banks: []renameFixtureBank{{"1", "T"}, {"2", "T"}}, bankID: "99", wantErr: `ambiguous: 2 banks named "T"`, want: map[string]string{"1": "T", "2": "T"}},
+		{name: "no bank id: ambiguous, nothing renamed", banks: []renameFixtureBank{{"1", "T"}, {"2", "T"}}, bankID: "", wantErr: `ambiguous: 2 banks named "T"`, want: map[string]string{"1": "T", "2": "T"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newTab(t, browserCtx)
+			banksURL := fixtureURL(srv, "/courses/7/banks", renameFixturePage(t.Name(), tt.banks))
+			if err := chromedp.Do(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body"))); err != nil {
+				t.Fatalf("navigate fixture: %v", err)
+			}
+			err := renameBankUI(ctx, chromedp.Do, nil, banksURL, "T", "X", tt.bankID)
+			if tt.wantErr == "" && err != nil {
+				t.Fatalf("renameBankUI() error = %v", err)
+			}
+			if tt.wantErr != "" && (err == nil || !errors.Is(err, errAmbiguousBank) || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("renameBankUI() error = %v, want an ambiguity error containing %q", err, tt.wantErr)
+			}
+			var saved []renameFixtureBank
+			if err := chromedp.Do(ctx, evaluateInto(`window.banksState()`, &saved)); err != nil {
+				t.Fatalf("read saved banks: %v", err)
+			}
+			got := map[string]string{}
+			for _, b := range saved {
+				got[b.ID] = b.Name
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("saved bank names = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestChromedpImporterImport_RenameAmbiguousSaysImportSucceeded: when the
+// imported bank cannot be told apart from another bank with the package's
+// title, the error must say the import succeeded and name the bank to fix by
+// hand, without suggesting deleting anything.
+func TestChromedpImporterImport_RenameAmbiguousSaysImportSucceeded(t *testing.T) {
+	t.Parallel()
+	importer := ChromedpImporter{
+		run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
+		findBank:      func(context.Context, string) (bool, error) { return true, nil },
+		bankNameCount: oneBankNamed,
+		evalBool:      func(context.Context, string) (bool, error) { return true, nil },
+		bankItemCount: func(context.Context) (int, error) { return 0, nil },
+		bankTitle:     func(context.Context) (string, error) { return "T", nil },
+		location:      func(context.Context) (string, error) { return "https://canvas.example.edu/courses/7/banks/42", nil },
+		renameBank: func(context.Context, string, string) error {
+			return newAmbiguousBankErr(2, "T")
+		},
+	}
+	_, err := importer.Import(t.Context(), &Request{
+		BaseURL: "https://canvas.example.edu", BrowserURL: "http://127.0.0.1:9222", CourseID: "7",
+		BankName: "X", ExpectedBankName: "T", Package: "quiz.zip", OnExisting: ExistingAppend,
+	})
+	if err == nil {
+		t.Fatal("Import() error = nil, want the rename failure")
+	}
+	for _, want := range []string{"the import succeeded", `Item Bank "42"`, "banks/42", `titled "T"`, `ambiguous: 2 banks named "T"`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Import() error = %q, want it to contain %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "delete") {
+		t.Errorf("Import() error = %q, must not suggest deleting banks", err)
+	}
+}

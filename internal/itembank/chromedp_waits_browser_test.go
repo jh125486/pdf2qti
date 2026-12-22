@@ -229,8 +229,12 @@ func listFixture(name, count, script string) string {
 func openableListFixture(name, count, script string) string {
 	open := `history.pushState({}, '', '/courses/7/banks/42');var b=document.createElement('button');b.setAttribute('aria-haspopup','true');b.textContent='Actions';document.body.appendChild(b)`
 	row := bankListRow(`<button onclick="`+open+`">`+name+`</button>`, "Jan 1", count, "-", "Jan 1", "")
-	return bankListPage([]string{"Name", "Updated", "Questions", "Last Used", "Created", ""}, row) + script
+	return searchBoxFixture + bankListPage([]string{"Name", "Updated", "Questions", "Last Used", "Created", ""}, row) + script
 }
+
+// searchBoxFixture is the Banks page's search input. The static fixtures do
+// not filter on input; their rows all contain the searched names.
+const searchBoxFixture = `<label for="s">Bank</label><input id="s" type="text" placeholder="Search Banks">`
 
 func TestWaitBankRowReady_Chrome(t *testing.T) {
 	t.Parallel()
@@ -279,13 +283,12 @@ func TestPollBankItemCount_Chrome(t *testing.T) {
 		return afterDelay(`document.querySelector('tbody td:nth-child(3)').textContent='` + count + `'`)
 	}
 	for _, tt := range []struct {
-		name              string
-		html              string
-		primary, fallback string
-		expected          int
+		name     string
+		html     string
+		primary  string
+		expected int
 	}{
 		{name: "76-question bank reads the list total", html: openableListFixture("Bank", "76", ""), primary: "Bank", expected: 76},
-		{name: "fallback name", html: openableListFixture("Chapter 1 Quiz", "51", ""), primary: "Chapter 1", fallback: "Chapter 1 Quiz", expected: 51},
 		{name: "count lags then matches", html: openableListFixture("Bank", "3", hydrate("76")), primary: "Bank", expected: 76},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -295,14 +298,14 @@ func TestPollBankItemCount_Chrome(t *testing.T) {
 			if err := chromedp.Do(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body"))); err != nil {
 				t.Fatalf("navigate fixture: %v", err)
 			}
-			got, err := ChromedpImporter{}.pollBankItemCount(ctx, chromedp.Do, banksURL, tt.primary, tt.fallback, tt.expected)
+			got, err := ChromedpImporter{}.pollBankItemCount(ctx, chromedp.Do, banksURL, tt.primary, tt.expected)
 			if err != nil {
 				t.Fatalf("pollBankItemCount() error = %v", err)
 			}
 			if got != tt.expected {
 				t.Fatalf("pollBankItemCount() = %d, want %d", got, tt.expected)
 			}
-			if strings.Contains(bankListCountMatchesJS(tt.primary, tt.fallback, tt.expected), "innerText.match") {
+			if strings.Contains(bankListCountMatchesJS(tt.primary, "", tt.expected), "innerText.match") {
 				t.Fatal("predicate must not use the old detail-page card regex")
 			}
 		})

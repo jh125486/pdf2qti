@@ -1,7 +1,11 @@
 // Package itembank imports QTI packages through Canvas New Quizzes UI.
 package itembank
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"strings"
+)
 
 // Existing controls how Import behaves when req.BankName already exists.
 type Existing string
@@ -75,3 +79,18 @@ type RandomQuizCreator interface {
 	PreflightRandomQuiz(context.Context, *QuizRequest) error
 	CreateRandomQuiz(context.Context, *QuizRequest) (QuizResult, error)
 }
+
+// NormalizeBankName trims name and rejects any internal whitespace other than
+// single spaces: the Banks list's rendered text (innerText) collapses runs of
+// whitespace, so a name containing them could never match its own row.
+func NormalizeBankName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name != collapseSpace(name) {
+		return "", fmt.Errorf("item bank name %q contains runs of whitespace or non-space whitespace, which the Banks list collapses; use single spaces", name)
+	}
+	return name, nil
+}
+
+// collapseSpace replaces every run of whitespace with one space and trims, the
+// way the rendered list text does.
+func collapseSpace(s string) string { return strings.Join(strings.Fields(s), " ") }

@@ -230,8 +230,9 @@ shown; the old count expression
 returned 50. The expected total (76) could therefore never match, so
 `pollBankItemCount` always ran out its retries.
 
-The Item Banks list page (`/courses/<id>/banks`) is not paginated this way:
-each bank is a `<tr>` whose first cell holds a `<button>` with the bank name
+The list page shows each bank's true question total (it is paginated by bank,
+not by question; see Symptom 5): each bank is a `<tr>` whose first cell holds a
+`<button>` with the bank name
 and whose "Questions" column (third cell: Name, Updated, Questions, Last Used,
 Created, actions) shows the true total as plain text, e.g. `76`.
 
@@ -251,6 +252,114 @@ count and open always resolve the same element. Matches are also restricted to t
 control (the first button in the row), so row action buttons such as "Edit bank <title>" can never
 be mistaken for a bank-name button. The rename path's "Edit bank <title>" lookup (`editBankActionJS`)
 does the inverse and skips each row's name button.
+
+## Symptom 5: the Banks list is paginated (bank on page 2 reported missing)
+
+The Banks list (`/courses/<id>/banks`) shows 50 banks per page, sorted by
+name ascending, and the code read only the rendered first page. Any bank that
+sorts onto page 2 or later (for example "ZZ TEST ...", or any bank once the
+course holds more than one page of them) was reported missing. With the default
+`--on-existing=fail` the importer then tried to CREATE the bank again (a
+duplicate), failed with `created Item Bank "X" was not found in the course bank
+list afterward`, and never imported the questions; `--on-existing=append` had
+the same flaw. The post-create visibility check had the same page-1 limit.
+
+Search box, verified live on the real Banks page (a course with 59 banks): it
+is a textbox whose accessible name is "Search Banks" (visible label "Bank").
+The list filters as you type, with no Enter key or button; results appear
+within a few seconds; an exact-name search lists the matching banks on one
+page; and when nothing matches the page shows the heading "No Results Found"
+followed by "Your filter is set to "Courses" which will narrow what you can
+search for. Try adjusting the filter to "Shared with Me"". The whole flow was
+also verified live: a bank on page 2 is found through the search, and a
+fresh-bank import of a 45-question ZIP succeeded with question types
+preserved. Not verified: the zero-bank empty state (a course with zero banks
+may render no search box).
+
+Fix: every fresh navigation to the Banks list that is followed by a bank lookup
+now also searches (a navigation discards the filter). `bankSearchTasks`:
+
+1. locates the input (`markBankSearchInputJS`: placeholder, aria-label or label
+   text containing "search banks", else an `input[type=search]`);
+2. focuses it, backspaces whatever it already holds, and types the bank name
+   with real key events (so React state updates; setting `.value` would not);
+3. waits for the typed value to land, then for the filtered results
+   (`bankSearchAppliedJS`: either the "No Results Found" empty state (matched case-insensitively, as is "no search results found"), or every body-row
+   name contains the term). This stops a following one-shot read or click
+   landing on the still-unfiltered first page. A timeout of this last wait is
+   not fatal, since Canvas's matching rules are not documented; the existing
+   polled exact-match checks (`bankExistsJS`, `clickBankRowJS`,
+   `bankListQuestionCountJS`) remain the anti-race mechanism and decide.
+
+Those checks still match the name exactly, so a search for "ABS Chapter 1" that
+also lists "ABS Chapter 12" never matches the latter. The searching call sites
+are the initial existence check, the post-create visibility check,
+`recoverStuckImport`, `pollBankItemCount` and both list visits in
+`renameBankUI`. The search runs in the same `run` call as the navigation, so
+Import()'s run-call sequence is unchanged. The open-bank clicks in `Import()`
+and `renameBankUI` are polled rather than one-shot, for the same re-render
+reason.
+
+Which name is searched: one name per visit, never a short wait deciding the
+first name is missing.
+
+- `pollBankItemCount` runs after the rename-back was confirmed, so it always
+  searches and matches the final bank name only. A row under the pre-rename
+  (QTI assessment) title belongs to some other bank, and matching it could
+  report that bank's question count.
+- `recoverStuckImport` can run before the rename, so it searches the requested
+  name first and, when the row is missing and a second name exists,
+  re-navigates and alternates to the pre-rename name (`bankSearchName`).
+
+Identical bank names: the course can hold several banks with the same name,
+and the name-based row helpers would use the first in the DOM.
+
+- Before importing into an existing bank, when reopening after a rename, and in
+  `pollBankItemCount` (as soon as the bank's row is listed, before the 30s
+  count poll), the exact-name matches are counted and a count above one fails
+  with `ambiguous: N banks named "X"` instead of guessing.
+- The rename-back is different: the normal first run can find another bank
+  already titled like the package (T), for example a stranded earlier run or a
+  hand-made bank, so after a successful import two banks are named T. The
+  importer knows its own bank (it is on that bank's detail page, `/banks/<id>`,
+  just before `renameBankUI`), so `renameBankUI` takes the id, opens each
+  duplicate in turn until the route carries that id (`bankIndexByID`), and
+  clicks that row's "Edit bank" control (`editBankActionNthJS`). After the
+  rename it reopens the bank under its new title and checks the id again
+  (`verifyOpenedBankID`), so a wrong-bank rename is reported, not silent.
+- Only when the importer's own bank cannot be identified does the rename fail
+  with the ambiguity error. `Import()` then says the import succeeded, names
+  the bank id and URL (still titled T) and that it was not renamed; nothing is
+  deleted or guessed.
+
+Names with odd whitespace: the list's rendered text collapses runs of
+whitespace, so a name containing them could never match its own row.
+`--bank-name` (and `Import`) are trimmed and rejected if they contain runs of
+whitespace or non-space whitespace (`NormalizeBankName`); the package title
+(`ExpectedBankName`) and the title read back from the page are both collapsed
+the same way before they are compared.
+
+No search box (a course with zero banks may render none): the unfiltered list
+is used only on positive evidence that it is a single page, namely the Banks
+table (the table whose header has the Name and Questions columns, not skeleton
+rows or other tables) has rendered with fewer than 50 rows (the page size), or
+the page shows an explicit empty state (`bankSingleListPageJS`; the empty-state
+wording, including the typographic apostrophe, is a guess, since the real one
+has not been seen). Otherwise the search keeps waiting for the box, up to 10s
+plus 30s, and then fails.
+
+Timing: the search adds typically a few seconds per list visit; the worst case
+is 40s (10s locate + 10s typed value + 20s results, or 10s + 30s without a
+box). `importTimeout` adds four worst-case searches, the normal create-and-
+rename path: the initial check, the post-create check, and the two
+`renameBankUI` visits (old title, new title). `pollBankItemCount`'s
+per-attempt budget is 120s and `recoverStuckImport`'s is 150s.
+
+Not covered: the quiz builder's "select Item Bank" picker dialog (the
+`CreateRandomQuiz` step that clicks the bank's entry with
+`clickTextJS(..., req.BankName)`) is a different UI from the Banks page; it
+matches by name inside the picker and may have the same pagination limit. It is
+left for a follow-up.
 
 ## Prior "suggested fix direction" (historical, superseded)
 

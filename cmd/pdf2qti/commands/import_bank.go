@@ -50,6 +50,11 @@ func (c *ImportBankCmd) Run(ctx context.Context, _ *CLI) error { //nolint:gocycl
 	if c.CreateRandomQuiz < 0 {
 		return fmt.Errorf("--create-random-quiz must be non-negative: %d", c.CreateRandomQuiz)
 	}
+	bankName, err := itembank.NormalizeBankName(c.BankName)
+	if err != nil {
+		return fmt.Errorf("--bank-name: %w", err)
+	}
+	c.BankName = bankName
 	if err := validateQTIPackage(c.Package); err != nil {
 		return err
 	}

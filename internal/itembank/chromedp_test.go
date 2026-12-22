@@ -86,7 +86,7 @@ func TestChromedpImporterImport_Table(t *testing.T) { //nolint:gocyclo // table 
 			t.Parallel()
 			calls := 0
 			bankExistsCalls := 0
-			importer := ChromedpImporter{run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
+			importer := ChromedpImporter{bankNameCount: oneBankNamed, run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
 				calls++
 				if calls == tt.failAt {
 					return errors.New("browser failed")
@@ -162,6 +162,10 @@ func TestChromedpImporterImport_Table(t *testing.T) { //nolint:gocyclo // table 
 	}
 }
 
+// importTimeoutBase is the 300s poll budget plus four worst-case Banks-list
+// searches.
+const importTimeoutBase = 300*time.Second + 4*bankSearchWorstCase
+
 func TestImportTimeout_Table(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
@@ -169,9 +173,9 @@ func TestImportTimeout_Table(t *testing.T) {
 		expectedItemCount int
 		want              time.Duration
 	}{
-		{name: "no expected count", expectedItemCount: 0, want: 300 * time.Second},
-		{name: "small bank", expectedItemCount: 20, want: 300 * time.Second},
-		{name: "large bank scales", expectedItemCount: 60, want: 340 * time.Second},
+		{name: "no expected count", expectedItemCount: 0, want: importTimeoutBase},
+		{name: "small bank", expectedItemCount: 20, want: importTimeoutBase},
+		{name: "large bank scales", expectedItemCount: 60, want: importTimeoutBase + 40*time.Second},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -213,6 +217,7 @@ func TestIsTimeoutLike_Table(t *testing.T) {
 func TestChromedpImporterRecoverStuckImport_UnknownBaselineNeverRecovers(t *testing.T) {
 	t.Parallel()
 	importer := ChromedpImporter{
+		bankNameCount: oneBankNamed,
 		run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
 		bankItemCount: func(context.Context) (int, error) { return 5, nil }, // bank has content
 	}
@@ -282,8 +287,9 @@ func TestChromedpImporterRecoverStuckImport_Table(t *testing.T) {
 			calls := 0
 			reads := 0
 			navs := 0
-			navBatch := navigateBanksListTasks("")
+			navBatch := navigateBanksListTasks("", "")
 			importer := ChromedpImporter{
+				bankNameCount: oneBankNamed,
 				run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
 					calls++
 					if sameBatch(actions[0], navBatch) {
@@ -342,8 +348,9 @@ func TestChromedpImporterImport_ListBaselineAndExpectedTotals(t *testing.T) { //
 			openedAfterReads := -1
 			wantOpenJS := clickBankRowJS("Bank", "")
 			importer := ChromedpImporter{
-				run:      func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
-				findBank: func(context.Context, string) (bool, error) { return tt.existing, nil },
+				bankNameCount: oneBankNamed,
+				run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
+				findBank:      func(context.Context, string) (bool, error) { return tt.existing, nil },
 				evalBool: func(_ context.Context, js string) (bool, error) {
 					if js == wantOpenJS {
 						openedAfterReads = reads
@@ -389,26 +396,27 @@ func TestChromedpImporterImport_ListBaselineAndExpectedTotals(t *testing.T) { //
 // guard for the detail-page pagination bug (50 cards per page, so banks over
 // 50 questions never matched). chromedp.Poll now returns an opaque closure, so
 // the predicate it evaluates can no longer be read back out of the action;
-// instead this checks that pollBankItemCount issues exactly one poll for a
-// matching list total, and that the predicate it is built from
+// instead this checks that pollBankItemCount issues exactly two polls (row
+// listed, count matched) for a matching list total, and that the predicate it is built from
 // (bankListCountMatchesJS) is the list-row predicate and not the old
 // detail-page card regex.
 func TestChromedpImporterPollBankItemCount_UsesListPredicate(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		name              string
-		primary, fallback string
-		expected          int
+		name     string
+		primary  string
+		expected int
 	}{
-		{name: "76-question bank, primary only", primary: "Bank", expected: 76},
-		{name: "primary with fallback name", primary: "Chapter 1", fallback: "Chapter 1 Quiz", expected: 51},
+		{name: "76-question bank", primary: "Bank", expected: 76},
+		{name: "name that prefixes another bank's title", primary: "Chapter 1", expected: 51},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			polls := 0
-			navBatch := navigateBanksListTasks("")
+			navBatch := navigateBanksListTasks("", "")
 			openBatch := openBankFromListTasks("", "")
 			importer := ChromedpImporter{
+				bankNameCount: oneBankNamed,
 				run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
 					if !sameBatch(actions[0], navBatch) && !sameBatch(actions[0], openBatch) {
 						polls++
@@ -417,17 +425,18 @@ func TestChromedpImporterPollBankItemCount_UsesListPredicate(t *testing.T) {
 				},
 				bankItemCount: func(context.Context) (int, error) { return tt.expected, nil },
 			}
-			got, err := importer.pollBankItemCount(t.Context(), importer.run, "https://canvas.example.edu/courses/7/banks", tt.primary, tt.fallback, tt.expected)
+			got, err := importer.pollBankItemCount(t.Context(), importer.run, "https://canvas.example.edu/courses/7/banks", tt.primary, tt.expected)
 			if err != nil {
 				t.Fatalf("pollBankItemCount() error = %v", err)
 			}
 			if got != tt.expected {
 				t.Fatalf("pollBankItemCount() = %d, want %d", got, tt.expected)
 			}
-			if polls != 1 {
-				t.Fatalf("poll actions = %d, want 1", polls)
+			// One poll for the bank's row being listed, one for the count.
+			if polls != 2 {
+				t.Fatalf("poll actions = %d, want 2", polls)
 			}
-			predicate := bankListCountMatchesJS(tt.primary, tt.fallback, tt.expected)
+			predicate := bankListCountMatchesJS(tt.primary, "", tt.expected)
 			if !strings.Contains(predicate, bankRowButtonFinderJS(jsString(tt.primary))) {
 				t.Fatalf("poll predicate = %q, want it built on the list-row finder", predicate)
 			}
@@ -464,7 +473,8 @@ func TestChromedpImporterStableBankItemCount_Table(t *testing.T) {
 			t.Parallel()
 			reads := 0
 			importer := ChromedpImporter{
-				run: func(_ context.Context, _ ...chromedp.Action[chromedp.Void]) error { return tt.sleepErr },
+				bankNameCount: oneBankNamed,
+				run:           func(_ context.Context, _ ...chromedp.Action[chromedp.Void]) error { return tt.sleepErr },
 				bankItemCount: func(context.Context) (int, error) {
 					reads++
 					if reads == tt.readErrAt {
@@ -513,6 +523,7 @@ func TestChromedpImporterImport_RecoversFromUploadTimeout(t *testing.T) {
 			t.Parallel()
 			calls := 0
 			importer := ChromedpImporter{
+				bankNameCount: oneBankNamed,
 				run: func(_ context.Context, _ ...chromedp.Action[chromedp.Void]) error {
 					calls++
 					if calls == tt.failAt {
@@ -794,7 +805,7 @@ func TestChromedpImporterPollBankItemCount_Table(t *testing.T) { //nolint:gocycl
 	t.Parallel()
 	for _, tt := range []struct {
 		name          string
-		pollFailCount int   // number of leading poll attempts that time out
+		pollFailCount int   // number of leading count-poll attempts that time out
 		pollErr       error // error those failing polls return
 		openFailCount int   // number of leading open-bank attempts that time out
 		listCount     int   // list-row count the bankItemCount hook reports
@@ -803,23 +814,25 @@ func TestChromedpImporterPollBankItemCount_Table(t *testing.T) { //nolint:gocycl
 		expectedCalls int
 		wantOpens     int // total open-bank batches, failed attempts included
 	}{
-		{name: "succeeds first try", listCount: 3, wantCount: 3, expectedCalls: 3, wantOpens: 1},
-		{name: "76-question bank uses the list total", listCount: 76, wantCount: 76, expectedCalls: 3, wantOpens: 1},
-		{name: "list count lagging then matching", pollFailCount: 1, listCount: 3, wantCount: 3, expectedCalls: 5, wantOpens: 1},
-		{name: "succeeds after two retries", pollFailCount: 2, listCount: 3, wantCount: 3, expectedCalls: 7, wantOpens: 1},
-		{name: "exhausts retries and fails", pollFailCount: 3, wantErr: "waiting for function failed: timeout", expectedCalls: 6},
-		{name: "non-timeout poll error returns immediately", pollFailCount: 1, pollErr: errors.New("browser failed"), wantErr: "browser failed", expectedCalls: 2},
-		{name: "list row missing after match is retried then fails", listCount: -1, wantErr: "row not found", expectedCalls: 6},
-		{name: "open bank timeout retries from a fresh list", openFailCount: 1, listCount: 3, wantCount: 3, expectedCalls: 6, wantOpens: 2},
+		{name: "succeeds first try", listCount: 3, wantCount: 3, expectedCalls: 4, wantOpens: 1},
+		{name: "76-question bank uses the list total", listCount: 76, wantCount: 76, expectedCalls: 4, wantOpens: 1},
+		{name: "list count lagging then matching", pollFailCount: 1, listCount: 3, wantCount: 3, expectedCalls: 7, wantOpens: 1},
+		{name: "succeeds after two retries", pollFailCount: 2, listCount: 3, wantCount: 3, expectedCalls: 10, wantOpens: 1},
+		{name: "exhausts retries and fails", pollFailCount: 3, wantErr: "waiting for function failed: timeout", expectedCalls: 9},
+		{name: "non-timeout poll error returns immediately", pollFailCount: 1, pollErr: errors.New("browser failed"), wantErr: "browser failed", expectedCalls: 3},
+		{name: "list row missing after match is retried then fails", listCount: -1, wantErr: "row not found", expectedCalls: 9},
+		{name: "open bank timeout retries from a fresh list", openFailCount: 1, listCount: 3, wantCount: 3, expectedCalls: 8, wantOpens: 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			pollAttempts := 0
+			countPolls := 0
 			openAttempts := 0
 			calls := 0
 			openBatch := openBankFromListTasks("", "")
-			navBatch := navigateBanksListTasks("")
+			navBatch := navigateBanksListTasks("", "")
 			importer := ChromedpImporter{
+				bankNameCount: oneBankNamed,
 				run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
 					calls++
 					// runResilient always calls run with a single action; identify
@@ -828,12 +841,18 @@ func TestChromedpImporterPollBankItemCount_Table(t *testing.T) { //nolint:gocycl
 					isNav := sameBatch(actions[0], navBatch)
 					isOpen := sameBatch(actions[0], openBatch)
 					if !isNav && !isOpen {
+						// Each attempt polls twice: the bank's row listed
+						// (odd), then the count match (even); only the count
+						// polls fail.
 						pollAttempts++
-						if pollAttempts <= tt.pollFailCount {
-							if tt.pollErr != nil {
-								return tt.pollErr
+						if pollAttempts%2 == 0 {
+							countPolls++
+							if countPolls <= tt.pollFailCount {
+								if tt.pollErr != nil {
+									return tt.pollErr
+								}
+								return errors.New("waiting for function failed: timeout")
 							}
-							return errors.New("waiting for function failed: timeout")
 						}
 						return nil
 					}
@@ -847,7 +866,7 @@ func TestChromedpImporterPollBankItemCount_Table(t *testing.T) { //nolint:gocycl
 				},
 				bankItemCount: func(context.Context) (int, error) { return tt.listCount, nil },
 			}
-			got, err := importer.pollBankItemCount(t.Context(), importer.run, "https://canvas.example.edu/courses/7/banks", "Bank", "", 3)
+			got, err := importer.pollBankItemCount(t.Context(), importer.run, "https://canvas.example.edu/courses/7/banks", "Bank", 3)
 			if tt.wantErr == "" && err != nil {
 				t.Fatalf("pollBankItemCount() error = %v", err)
 			}
@@ -876,8 +895,9 @@ func TestChromedpImporterImport_AbortsOnUnknownBaseline(t *testing.T) {
 	t.Parallel()
 	calls := 0
 	importer := ChromedpImporter{
-		run:      func(context.Context, ...chromedp.Action[chromedp.Void]) error { calls++; return nil },
-		findBank: func(context.Context, string) (bool, error) { return true, nil }, // existing bank
+		bankNameCount: oneBankNamed,
+		run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { calls++; return nil },
+		findBank:      func(context.Context, string) (bool, error) { return true, nil }, // existing bank
 		// The mocked run field never populates chromedp.Evaluate's
 		// out-parameter, so the "open bank" click (routed through
 		// evaluateBool) needs this hook to succeed and reach the baseline
@@ -928,9 +948,10 @@ func TestChromedpImporterImport_VerifiesMetadata(t *testing.T) {
 			calls := 0
 			bankItemCountCalls := 0
 			importer := ChromedpImporter{
-				run:       func(context.Context, ...chromedp.Action[chromedp.Void]) error { calls++; return nil },
-				findBank:  func(context.Context, string) (bool, error) { return true, nil },
-				bankTitle: func(context.Context) (string, error) { return tt.title, tt.titleErr },
+				bankNameCount: oneBankNamed,
+				run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { calls++; return nil },
+				findBank:      func(context.Context, string) (bool, error) { return true, nil },
+				bankTitle:     func(context.Context) (string, error) { return tt.title, tt.titleErr },
 				// The mocked run field never populates chromedp.Evaluate's
 				// out-parameter, so every evaluateBool-routed click (open
 				// bank, popover trigger, menu item, Import button) needs this
@@ -991,9 +1012,10 @@ func TestChromedpImporterImport_RenamesBankToRequestedName(t *testing.T) {
 			var renameCalled bool
 			var gotOld, gotNew string
 			importer := ChromedpImporter{
-				run:       func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
-				findBank:  func(context.Context, string) (bool, error) { return true, nil },
-				bankTitle: func(context.Context) (string, error) { return tt.canvasTitle, nil },
+				bankNameCount: oneBankNamed,
+				run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
+				findBank:      func(context.Context, string) (bool, error) { return true, nil },
+				bankTitle:     func(context.Context) (string, error) { return tt.canvasTitle, nil },
 				// The mocked run field never populates chromedp.Evaluate's
 				// out-parameter, so every evaluateBool-routed click (open
 				// bank, popover trigger, menu item, Import button) needs this
@@ -1161,15 +1183,13 @@ func TestRenameBankUI_Table(t *testing.T) {
 			// out-parameter, so every click (open edit dialog, save, reopen)
 			// needs this hook to succeed; run() still controls the plain
 			// WaitVisible/SendKeys/Sleep/Navigate steps by call index.
-			first := true
-			evalBool := func(context.Context, string) (bool, error) {
-				if tt.missFirstClick && first {
-					first = false
+			evalBool := func(_ context.Context, js string) (bool, error) {
+				if tt.missFirstClick && js == editBankActionJS("Old Name") {
 					return false, nil
 				}
 				return true, nil
 			}
-			err := renameBankUI(t.Context(), run, evalBool, "https://canvas.example.edu/courses/7/banks", "Old Name", "New Name")
+			err := renameBankUI(t.Context(), run, evalBool, "https://canvas.example.edu/courses/7/banks", "Old Name", "New Name", "")
 			if tt.wantErr == "" && err != nil {
 				t.Fatalf("renameBankUI() error = %v", err)
 			}
@@ -1201,7 +1221,7 @@ func TestRenameBankUI_ReopenChecksBeforeClicking(t *testing.T) {
 		}
 		return true, nil
 	}
-	err := renameBankUI(t.Context(), run, evalBool, "https://canvas.example.edu/courses/7/banks", "Old Name", "New Name")
+	err := renameBankUI(t.Context(), run, evalBool, "https://canvas.example.edu/courses/7/banks", "Old Name", "New Name", "")
 	if err == nil || !strings.Contains(err.Error(), `reopen renamed Item Bank: "New Name" not found in bank list`) {
 		t.Fatalf("renameBankUI() error = %v, want a reopen-not-found error", err)
 	}
@@ -1394,6 +1414,7 @@ func TestChromedpImporterEnsureSession_Table(t *testing.T) {
 			var submitLoginCalled bool
 			var gotUser, gotPass string
 			importer := ChromedpImporter{
+				bankNameCount:     oneBankNamed,
 				run:               func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
 				loginPageDetected: func(context.Context) (bool, error) { return tt.loginPage, tt.loginPageErr },
 				submitLogin: func(_ context.Context, user, pass string) error {
@@ -1483,6 +1504,7 @@ func TestChromedpImporterEnsureSession_ProductionLoginFill(t *testing.T) {
 				return nil
 			}
 			importer := ChromedpImporter{
+				bankNameCount:     oneBankNamed,
 				loginPageDetected: func(context.Context) (bool, error) { return true, nil },
 			}
 			err := importer.ensureSession(t.Context(), run, "https://canvas.example.edu", "eagle", "hunter2")
@@ -1514,8 +1536,9 @@ func TestChromedpImporterImport_HeadlessEnsuresSession(t *testing.T) {
 			t.Parallel()
 			var loginChecked, loggedIn bool
 			importer := ChromedpImporter{
-				run:      func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
-				findBank: func(context.Context, string) (bool, error) { return true, nil },
+				bankNameCount: oneBankNamed,
+				run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
+				findBank:      func(context.Context, string) (bool, error) { return true, nil },
 				loginPageDetected: func(context.Context) (bool, error) {
 					loginChecked = true
 					return tt.loginPage, nil
@@ -1716,6 +1739,7 @@ func TestChromedpImporterCreateRandomQuiz_Table(t *testing.T) { //nolint:gocyclo
 			t.Parallel()
 			calls := 0
 			creator := ChromedpImporter{
+				bankNameCount: oneBankNamed,
 				run: func(_ context.Context, _ ...chromedp.Action[chromedp.Void]) error {
 					calls++
 					if tt.failAt != 0 && calls == tt.failAt {
@@ -1881,6 +1905,7 @@ func TestChromedpImporterPreflightRandomQuiz_Table(t *testing.T) {
 			t.Parallel()
 			calls := 0
 			creator := ChromedpImporter{
+				bankNameCount: oneBankNamed,
 				run: func(context.Context, ...chromedp.Action[chromedp.Void]) error {
 					calls++
 					if calls == tt.failAt {
@@ -1907,3 +1932,7 @@ func TestChromedpImporterPreflightRandomQuiz_Table(t *testing.T) {
 		})
 	}
 }
+
+// oneBankNamed is the bankNameCount hook for tests that mock the browser: the
+// bank is always unique.
+func oneBankNamed(context.Context, string) (int, error) { return 1, nil }
