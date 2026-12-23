@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -957,5 +958,115 @@ func TestChromedpImporterImport_RenameNotListedSaysImportSucceeded(t *testing.T)
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("Import() error = %q, want it to contain %q", err, want)
 		}
+	}
+}
+
+// TestRenameBankUI_NotListedNeverEdits: when the poll for the bank's row times
+// out (listed == false), the rename stops with errImportedBankNotListed and
+// never polls for an edit control, so a same-titled bank that renders later
+// cannot be edited without identity verification.
+func TestRenameBankUI_NotListedNeverEdits(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var calls []string
+	run := func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil }
+	evalBool := func(_ context.Context, js string) (bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, js)
+		return false, nil
+	}
+	err := renameBankUI(t.Context(), run, evalBool, "https://canvas.example.edu/courses/7/banks", "T", "X", "42")
+	if !errors.Is(err, errImportedBankNotListed) {
+		t.Fatalf("renameBankUI() error = %v, want errImportedBankNotListed", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 1 {
+		t.Fatalf("evalBool calls = %d, want 1 (only the row-listed poll; no edit-control poll)", len(calls))
+	}
+	if strings.Contains(calls[0], "Edit bank") {
+		t.Fatalf("the only poll was for an edit control: %s", calls[0])
+	}
+}
+
+// TestRenameBankUI_Chrome_DialogNeverCloses: after Save Changes the dialog
+// never closes, so the outcome is unknown: errRenameOutcomeUnknown, not
+// errRenameUnverified (which means the save was confirmed).
+func TestRenameBankUI_Chrome_DialogNeverCloses(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	ctx := newTab(t, browserCtx)
+	page := strings.Replace(renameFixturePage(t.Name(), []renameFixtureBank{{"2", "T"}}), "d.remove(); render();", "render();", 1)
+	banksURL := fixtureURL(srv, "/courses/7/banks", page)
+	if err := chromedp.Do(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body"))); err != nil {
+		t.Fatalf("navigate fixture: %v", err)
+	}
+	err := renameBankUI(ctx, chromedp.Do, nil, banksURL, "T", "X", "2")
+	if err == nil || !errors.Is(err, errRenameOutcomeUnknown) || errors.Is(err, errRenameUnverified) {
+		t.Fatalf("renameBankUI() error = %v, want errRenameOutcomeUnknown only", err)
+	}
+}
+
+// TestChromedpImporterImport_RenameStageMessages: what Import() may claim for
+// each rename stage.
+func TestChromedpImporterImport_RenameStageMessages(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		err     error
+		want    []string
+		notWant []string
+	}{
+		{
+			name:    "before save",
+			err:     fmt.Errorf("open edit bank dialog: %w", errImportedBankNotListed),
+			want:    []string{"the import succeeded", "banks/42", "still titled", "nothing was edited"},
+			notWant: []string{"was renamed", "outcome is unknown"},
+		},
+		{
+			name:    "outcome unknown",
+			err:     fmt.Errorf("%w: dialog did not close", errRenameOutcomeUnknown),
+			want:    []string{"the import succeeded", "banks/42", "attempted", "outcome is unknown", "check the bank's title"},
+			notWant: []string{"still titled", "was renamed", "not renamed", "could not be verified"},
+		},
+		{
+			name:    "after confirmed save",
+			err:     fmt.Errorf("%w: reopen", errRenameUnverified),
+			want:    []string{"the import succeeded", "banks/42", "was renamed from", "could not be verified"},
+			notWant: []string{"still titled", "not renamed", "outcome is unknown"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			importer := ChromedpImporter{
+				run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
+				findBank:      func(context.Context, string) (bool, error) { return true, nil },
+				bankNameCount: oneBankNamed,
+				evalBool:      func(context.Context, string) (bool, error) { return true, nil },
+				bankItemCount: func(context.Context) (int, error) { return 0, nil },
+				bankTitle:     func(context.Context) (string, error) { return "T", nil },
+				location:      func(context.Context) (string, error) { return "https://canvas.example.edu/courses/7/banks/42", nil },
+				renameBank:    func(context.Context, string, string) error { return tt.err },
+			}
+			_, err := importer.Import(t.Context(), &Request{
+				BaseURL: "https://canvas.example.edu", BrowserURL: "http://127.0.0.1:9222", CourseID: "7",
+				BankName: "X", ExpectedBankName: "T", Package: "quiz.zip", OnExisting: ExistingAppend,
+			})
+			if err == nil {
+				t.Fatal("Import() error = nil")
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q missing %q", err, w)
+				}
+			}
+			for _, b := range tt.notWant {
+				if strings.Contains(err.Error(), b) {
+					t.Errorf("error %q must not contain %q", err, b)
+				}
+			}
+		})
 	}
 }

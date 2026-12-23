@@ -331,7 +331,8 @@ and the name-based row helpers would use the first in the DOM.
   the title: the searched list can omit the imported bank while holding another
   bank with the package title, and that other bank must not be edited. Each
   matching row is opened and its route compared before anything is edited; if
-  none is the imported bank, the rename fails without editing anything
+  none is the imported bank, or when the bank's row is never listed (poll
+  timeout; row 0 is never assumed), the rename fails without editing anything
   (`errImportedBankNotListed`, or the ambiguity error for several rows), and
   `Import()` says the import succeeded and gives the bank id and URL.
 - Only when the importer's own bank cannot be identified does the rename fail
@@ -339,7 +340,12 @@ and the name-based row helpers would use the first in the DOM.
   - Before the new title was saved (selecting the bank to edit, the dialog):
     the import succeeded, the bank (id and URL) is still titled T and was not
     renamed. Nothing is deleted or guessed.
-  - After the new title was saved (reloading the list and reopening the bank
+  - Save Changes clicked but the edit dialog never closed (the save may or
+    may not have committed): the error wraps `errRenameOutcomeUnknown` and
+    says the import succeeded (bank id and URL) and the rename was attempted
+    with an unknown outcome, so check the title in Canvas. It claims neither
+    "renamed" nor "not renamed".
+  - After the dialog closed and the new title was therefore saved (reloading the list and reopening the bank
     under it, e.g. because another bank already carries that name): the error
     wraps `errRenameUnverified` and says the import succeeded and the rename
     could not be verified, giving the bank id and URL and asking the user to

@@ -659,6 +659,10 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 					// The new title was already saved: do not claim the old one.
 					return Result{}, fmt.Errorf("the import succeeded: the questions are in Item Bank %q (%s); it was renamed from %q to %q but the rename could not be verified, so check its title in Canvas (%w)", bankIDFromURL(bankURL), bankURL, bankTitle, req.BankName, renameErr)
 				}
+				if errors.Is(renameErr, errRenameOutcomeUnknown) {
+					// Neither "renamed" nor "not renamed" may be claimed.
+					return Result{}, fmt.Errorf("the import succeeded: the questions are in Item Bank %q (%s); the rename from %q to %q was attempted but its outcome is unknown, so check the bank's title in Canvas (%w)", bankIDFromURL(bankURL), bankURL, bankTitle, req.BankName, renameErr)
+				}
 				if errors.Is(renameErr, errAmbiguousBank) || errors.Is(renameErr, errImportedBankNotListed) {
 					return Result{}, fmt.Errorf("the import succeeded: the questions are in Item Bank %q (%s), which is still titled %q; it was not renamed to %q because it could not be identified among the banks with that title (%w); nothing was edited", bankIDFromURL(bankURL), bankURL, bankTitle, req.BankName, renameErr)
 				}
@@ -1218,12 +1222,16 @@ var errImportedBankNotListed = errors.New("the imported bank was not found in th
 // each matching row is opened in turn and its route compared, and nothing is
 // edited unless a row is proven to be the imported bank. Failing that it
 // returns the ambiguity error (several rows) or errImportedBankNotListed (one
-// row, another bank). With no id, one row is used and several are ambiguous. A bank that never lists is left to the caller's own
-// not-found handling.
+// row, another bank). With no id, one row is used and several are ambiguous. A bank that never lists is errImportedBankNotListed.
 func selectRenameTarget(ctx context.Context, run chromedpRun, poll func(context.Context, string, time.Duration) (bool, error), check func(context.Context, string) (bool, error), banksURL, name, bankID string) (int, error) {
 	listed, err := poll(ctx, bankExistsJS(jsString(name)), 15*time.Second)
-	if err != nil || !listed {
+	if err != nil {
 		return 0, err
+	}
+	if !listed {
+		// Never fall through to row 0: a bank titled like this could appear
+		// later, during the edit-control poll, and be edited unverified.
+		return 0, fmt.Errorf("%w: no bank titled %q was listed", errImportedBankNotListed, name)
 	}
 	if err := awaitSearchSettled(ctx, poll, name); err != nil {
 		return 0, err
@@ -1748,10 +1756,16 @@ func renameBankUI(ctx context.Context, run chromedpRun, evalBool func(context.Co
 	}
 	// The dialog closing is the signal that the rename was accepted.
 	if err := run(ctx, chromedp.Poll[chromedp.Void](dialogClosedJS, chromedp.WithPollingTimeout(15*time.Second))); err != nil {
-		return fmt.Errorf("save bank name: %w", err)
+		// Save Changes was clicked but the dialog never confirmed closing:
+		// the save may or may not have committed.
+		return fmt.Errorf("%w: the edit dialog did not close after Save Changes: %w", errRenameOutcomeUnknown, err)
 	}
 	return reopenRenamedBank(ctx, run, pollCheck, clickCheck, banksURL, newTitle, bankID)
 }
+
+// errRenameOutcomeUnknown marks a rename whose Save Changes was clicked but
+// whose dialog never closed: the title may or may not have changed.
+var errRenameOutcomeUnknown = errors.New("the rename outcome is unknown")
 
 // errRenameUnverified marks a failure AFTER the rename was saved: the bank may
 // already carry its new title, so callers must not claim it is unchanged.
