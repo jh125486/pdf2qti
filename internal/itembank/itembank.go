@@ -84,7 +84,11 @@ type RandomQuizCreator interface {
 // single spaces: the Banks list's rendered text (innerText) collapses runs of
 // whitespace, so a name containing them could never match its own row.
 func NormalizeBankName(name string) (string, error) {
-	name = strings.TrimSpace(name)
+	trimmed := strings.TrimSpace(name)
+	if name != "" && trimmed == "" {
+		return "", fmt.Errorf("item bank name is blank")
+	}
+	name = trimmed
 	if name != collapseSpace(name) {
 		return "", fmt.Errorf("item bank name %q contains runs of whitespace or non-space whitespace, which the Banks list collapses; use single spaces", name)
 	}

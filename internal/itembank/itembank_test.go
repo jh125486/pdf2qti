@@ -17,7 +17,8 @@ func TestNormalizeBankName_Table(t *testing.T) {
 		{name: "double space inside", in: "ABS  Chapter 1", wantErr: true},
 		{name: "tab inside", in: "ABS\tChapter 1", wantErr: true},
 		{name: "newline inside", in: "ABS\nChapter 1", wantErr: true},
-		{name: "empty", in: "  ", want: ""},
+		{name: "blank", in: "  ", wantErr: true},
+		{name: "unset", in: "", want: ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

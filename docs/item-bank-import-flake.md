@@ -345,11 +345,22 @@ and the name-based row helpers would use the first in the DOM.
     says the import succeeded (bank id and URL) and the rename was attempted
     with an unknown outcome, so check the title in Canvas. It claims neither
     "renamed" nor "not renamed".
+  - (Stage note: because the edit control carries no bank id, tied rows are
+    re-checked for the same count on the fresh visit, and the final
+    reopen-by-new-title step is what detects the wrong bank being edited; the
+    message therefore never claims that this bank was renamed.)
   - After the dialog closed and the new title was therefore saved (reloading the list and reopening the bank
     under it, e.g. because another bank already carries that name): the error
     wraps `errRenameUnverified` and says the import succeeded and the rename
     could not be verified, giving the bank id and URL and asking the user to
     check its title in Canvas. It never says the bank is still titled T.
+- Follow-up hardening (review round): the imported bank's id is captured right
+  after the open-bank click and used for the rename and for timeout recovery,
+  which now accepts the reopened bank only if its route id matches (or, with
+  no id, only if the searched name is unique); a freshly created bank is
+  refused as ambiguous before any row is clicked; typing into the search box
+  re-marks the input and runs under a short deadline (3 attempts) so a React
+  remount cannot hang it; a whitespace-only `--bank-name` is rejected.
 - Lookups are only trusted from a searched list that looks settled
   (`awaitSearchSettled`). A stale or full first page cannot show a duplicate
   that sits on page 2, so the "applied" predicate (`bankSearchAppliedJS`)

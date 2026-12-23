@@ -73,13 +73,14 @@ func TestChromedpImporterImport_Table(t *testing.T) { //nolint:gocyclo // table 
 		{name: "created bank visibility check errors", onExisting: ExistingAppend, visibilityErr: errors.New("evaluate failed"), expectedCalls: 7, wantErr: "verify created Item Bank is visible"},
 		{name: "open bank", existing: true, failClickJS: wantOpenBankJS, onExisting: ExistingAppend, expectedCalls: 4, wantErr: "open Item Bank"},
 		{name: "wait actions", existing: true, failAt: 5, onExisting: ExistingAppend, expectedCalls: 5, wantErr: "wait for Item Bank actions"},
-		{name: "open actions", existing: true, failClickJS: wantPopoverTriggerJS, onExisting: ExistingAppend, expectedCalls: 5, wantErr: "open import actions"},
-		{name: "wait import menu", existing: true, failAt: 6, onExisting: ExistingAppend, expectedCalls: 6, wantErr: "wait for import menu"},
-		{name: "open dialog", existing: true, failClickJS: wantMenuItemJS, onExisting: ExistingAppend, expectedCalls: 6, wantErr: "open import dialog"},
-		{name: "attach package", existing: true, failAt: 7, onExisting: ExistingAppend, expectedCalls: 7, wantErr: "attach package"},
-		{name: "submit import", existing: true, failClickJS: wantImportClickJS, onExisting: ExistingAppend, expectedCalls: 8, wantErr: "submit import"},
-		{name: "wait completion", existing: true, failAt: 9, onExisting: ExistingAppend, expectedCalls: 9, wantErr: "wait for import completion"},
-		{name: "read location", existing: true, failAt: 10, onExisting: ExistingAppend, expectedCalls: 10, wantErr: "read Item Bank URL"},
+		{name: "open actions", existing: true, failClickJS: wantPopoverTriggerJS, onExisting: ExistingAppend, expectedCalls: 6, wantErr: "open import actions"},
+		{name: "read opened bank id", existing: true, failAt: 6, onExisting: ExistingAppend, expectedCalls: 6, wantErr: "read Item Bank URL"},
+		{name: "wait import menu", existing: true, failAt: 7, onExisting: ExistingAppend, expectedCalls: 7, wantErr: "wait for import menu"},
+		{name: "open dialog", existing: true, failClickJS: wantMenuItemJS, onExisting: ExistingAppend, expectedCalls: 7, wantErr: "open import dialog"},
+		{name: "attach package", existing: true, failAt: 8, onExisting: ExistingAppend, expectedCalls: 8, wantErr: "attach package"},
+		{name: "submit import", existing: true, failClickJS: wantImportClickJS, onExisting: ExistingAppend, expectedCalls: 9, wantErr: "submit import"},
+		{name: "wait completion", existing: true, failAt: 10, onExisting: ExistingAppend, expectedCalls: 10, wantErr: "wait for import completion"},
+		{name: "read location", existing: true, failAt: 11, onExisting: ExistingAppend, expectedCalls: 11, wantErr: "read Item Bank URL"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -225,7 +226,7 @@ func TestChromedpImporterRecoverStuckImport_UnknownBaselineNeverRecovers(t *test
 		run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
 		bankItemCount: func(context.Context) (int, error) { return 5, nil }, // bank has content
 	}
-	if got := importer.recoverStuckImport(t.Context(), importer.run, "https://canvas.example.edu/courses/7/banks", "Bank", "", -1); got {
+	if got := importer.recoverStuckImport(t.Context(), importer.run, "https://canvas.example.edu/courses/7/banks", "Bank", "", -1, ""); got {
 		t.Fatal("recoverStuckImport() = true with an unknown (-1) baseline, want false")
 	}
 }
@@ -312,7 +313,7 @@ func TestChromedpImporterRecoverStuckImport_Table(t *testing.T) {
 					return tt.reads[min(reads, len(tt.reads))-1], nil
 				},
 			}
-			if got := importer.recoverStuckImport(t.Context(), importer.run, "https://canvas.example.edu/courses/7/banks", "Bank", "", tt.baseline); got != tt.want {
+			if got := importer.recoverStuckImport(t.Context(), importer.run, "https://canvas.example.edu/courses/7/banks", "Bank", "", tt.baseline, ""); got != tt.want {
 				t.Fatalf("recoverStuckImport() = %v, want %v", got, tt.want)
 			}
 			// A failed reopen must send recovery back to the list before it reads again.

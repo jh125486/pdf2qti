@@ -478,6 +478,11 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 			// recoverStuckImport's doc comment for the timeout-recovery path).
 			return Result{}, fmt.Errorf("created Item Bank %q was not found in the course bank list afterward (the bank may not have been created, or a click earlier in the create-bank sequence may have silently missed; a stray, unshared Item Bank may now exist in Canvas and need manual cleanup)", req.BankName)
 		}
+		// Refuse a duplicate of the name before any row is clicked: the
+		// open-bank click below takes the first matching row.
+		if err := c.ensureUniqueBank(browser, run, req.BankName); err != nil {
+			return Result{}, fmt.Errorf("created Item Bank %q: %w", req.BankName, err)
+		}
 	}
 	// Recorded before the import dialog opens so a later timeout-recovery
 	// check (recoverStuckImport) can require the bank's item count to have
@@ -541,6 +546,14 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 	if err := run(browser, chromedp.WaitVisible(chromedp.CSS(`button[data-popover-trigger="true"]`))); err != nil {
 		return Result{}, fmt.Errorf("wait for Item Bank actions: %w", err)
 	}
+	// The bank the import is filling, by id, before anything is uploaded: the
+	// rename and any timeout recovery must act on this bank, not on another
+	// one that happens to carry the same title.
+	importLocation, locErr := c.readLocation(browser, run)
+	if locErr != nil {
+		return Result{}, fmt.Errorf("read Item Bank URL: %w", locErr)
+	}
+	importBankID := bankIDFromURL(importLocation)
 	triggerClicked, err := c.evaluateBool(browser, run, clickSelectorJS(`button[data-popover-trigger="true"]`))
 	if err != nil {
 		return Result{}, fmt.Errorf("open import actions: %w", err)
@@ -602,7 +615,7 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 		// content before giving up: recovering here also avoids leaving behind
 		// the stray, empty Item Bank a bare error would (the "Create Bank" step
 		// above already committed server-side by this point).
-		if !isTimeoutLike(stageErr) || !c.recoverStuckImport(sessionCtx, run, base.String(), req.BankName, req.ExpectedBankName, baselineItemCount) {
+		if !isTimeoutLike(stageErr) || !c.recoverStuckImport(sessionCtx, run, base.String(), req.BankName, req.ExpectedBankName, baselineItemCount, importBankID) {
 			return Result{}, fmt.Errorf("%s: %w", stage, stageErr)
 		}
 		// The recovered failure can be workCancel's own deadline expiring, in
@@ -648,16 +661,20 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 			if urlErr != nil {
 				return Result{}, fmt.Errorf("read Item Bank URL: %w", urlErr)
 			}
+			renameID := importBankID
+			if renameID == "" {
+				renameID = bankIDFromURL(bankURL)
+			}
 			var renameErr error
 			if c.renameBank != nil {
 				renameErr = c.renameBank(browser, bankTitle, req.BankName)
 			} else {
-				renameErr = renameBankUI(browser, run, c.evalBool, base.String(), bankTitle, req.BankName, bankIDFromURL(bankURL))
+				renameErr = renameBankUI(browser, run, c.evalBool, base.String(), bankTitle, req.BankName, renameID)
 			}
 			if renameErr != nil {
 				if errors.Is(renameErr, errRenameUnverified) {
 					// The new title was already saved: do not claim the old one.
-					return Result{}, fmt.Errorf("the import succeeded: the questions are in Item Bank %q (%s); it was renamed from %q to %q but the rename could not be verified, so check its title in Canvas (%w)", bankIDFromURL(bankURL), bankURL, bankTitle, req.BankName, renameErr)
+					return Result{}, fmt.Errorf("the import succeeded: the questions are in Item Bank %q (%s); a rename from %q to %q was saved but could not be verified as applying to this bank (another bank with the same title may have been the one edited), so check the titles of both banks in Canvas (%w)", bankIDFromURL(bankURL), bankURL, bankTitle, req.BankName, renameErr)
 				}
 				if errors.Is(renameErr, errRenameOutcomeUnknown) {
 					// Neither "renamed" nor "not renamed" may be claimed.
@@ -1265,6 +1282,21 @@ func selectRenameTarget(ctx context.Context, run chromedpRun, poll func(context.
 	if err := run(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body")), bankSearchTasks(name)); err != nil {
 		return 0, fmt.Errorf("return to Item Banks: %w", err)
 	}
+	// The position was proven on earlier visits; row order between visits is
+	// an assumption, so on this fresh visit wait for the list to settle and
+	// refuse to continue unless it holds the same number of matching rows.
+	// (The edit control carries no bank id, so this narrows, but cannot
+	// remove, the chance that tied rows swapped places.)
+	if err := awaitSearchSettled(ctx, poll, name); err != nil {
+		return 0, err
+	}
+	again, err := bankNameCountVia(ctx, run, check, name)
+	if err != nil {
+		return 0, err
+	}
+	if again != max(n, 1) {
+		return 0, newAmbiguousBankErr(again, name)
+	}
 	return idx, nil
 }
 
@@ -1453,7 +1485,7 @@ func openBankFromListTasks(bankName, expectedBankName string) chromedp.Action[ch
 // exists to prevent. A positive result reopens the bank, leaving the browser
 // positioned on the bank's page, exactly where the rest of Import() expects
 // to be after a normal completion.
-func (c ChromedpImporter) recoverStuckImport(sessionCtx context.Context, run chromedpRun, banksURL, bankName, expectedBankName string, baselineItemCount int) bool { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
+func (c ChromedpImporter) recoverStuckImport(sessionCtx context.Context, run chromedpRun, banksURL, bankName, expectedBankName string, baselineItemCount int, wantBankID string) bool { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
 	if baselineItemCount < 0 {
 		return false
 	}
@@ -1504,7 +1536,7 @@ func (c ChromedpImporter) recoverStuckImport(sessionCtx context.Context, run chr
 		}
 		// Growth is confirmed; a row that vanished again is a transient
 		// re-render, so retry the read-and-open rather than give up.
-		err := runResilient(ctx, run, openBankFromListTasks(bankName, expectedBankName))
+		err := c.openRecoveredBank(ctx, run, bankName, expectedBankName, visit, wantBankID)
 		if err == nil {
 			return true
 		}
@@ -1515,6 +1547,36 @@ func (c ChromedpImporter) recoverStuckImport(sessionCtx context.Context, run chr
 		return false
 	}
 	return false
+}
+
+// errRecoveredBankMismatch means the bank recovery opened is not the imported one.
+var errRecoveredBankMismatch = errors.New("the reopened bank is not the imported one")
+
+// openRecoveredBank reopens the bank from the searched list. The searched name
+// can match a stranded bank carrying the same title as well as the imported
+// one, and the row read and click take the first row, so it succeeds only when
+// the bank that opens is the imported one (by id) or, with no id known, when
+// the searched name is unique.
+func (c ChromedpImporter) openRecoveredBank(ctx context.Context, run chromedpRun, bankName, expectedBankName string, visit int, wantBankID string) error { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
+	if wantBankID == "" {
+		if err := c.ensureUniqueBank(ctx, run, bankSearchName(bankName, expectedBankName, visit)); err != nil {
+			return err
+		}
+	}
+	if err := runResilient(ctx, run, openBankFromListTasks(bankName, expectedBankName)); err != nil {
+		return err
+	}
+	if wantBankID == "" {
+		return nil
+	}
+	loc, err := c.readLocation(ctx, run)
+	if err != nil {
+		return err
+	}
+	if bankIDFromURL(loc) != wantBankID {
+		return errRecoveredBankMismatch
+	}
+	return nil
 }
 
 // pollBankItemCountAttemptTimeout bounds one pollBankItemCount attempt: the
@@ -2353,7 +2415,14 @@ const (
 	// box located only at the very end of the fallback wait (10s + 30s), then
 	// typing (10s) and the filtered results (20s), then the stable-list check
 	// of the uniqueness checks (20s) = 90s.
-	bankSearchWorstCase = bankSearchLocateTimeout + bankSearchNoBoxTimeout + bankSearchSettleTimeout + bankSearchAppliedTimeout + bankSearchSettledWait
+	bankSearchWorstCase = bankSearchLocateTimeout + bankSearchNoBoxTimeout + bankSearchSettleTimeout + bankSearchAppliedTimeout + bankSearchSettledWait + bankSearchTypeAttempts*(bankSearchRemarkTimeout+bankSearchTypeTimeout)
+	// bankSearchTypeAttempts, bankSearchRemarkTimeout and bankSearchTypeTimeout
+	// bound typing into the search box: up to this many attempts, each
+	// re-marking the input (it may have been remounted) and then clicking and
+	// typing under a short deadline.
+	bankSearchTypeAttempts  = 3
+	bankSearchRemarkTimeout = 5 * time.Second
+	bankSearchTypeTimeout   = 6 * time.Second
 	// bankSearchAppliedTimeout bounds the wait for the list to re-render as
 	// the filtered results. Live, results appear within a few seconds; the
 	// bound is generous because the list's render time varies (see
@@ -2579,20 +2648,10 @@ func bankSearchTasks(name string) chromedp.Action[chromedp.Void] {
 				return chromedp.Void{}, nil
 			}
 		}
-		current, err := chromedp.Evaluate[int](bankSearchValueLenJS())(ctx, t)
-		if err != nil {
+		if err := typeBankSearchTerm(ctx, t, term); err != nil {
 			return fail(err)
 		}
-		steps := chromedp.Steps(
-			// chromedp.Click, not JS dispatch: SendKeys needs real focus
-			// (same as the other React inputs filled in this file). The term is
-			// typed whitespace-folded: key events cannot type a non-breaking
-			// space (it is dropped), and every comparison folds both sides.
-			chromedp.Click(chromedp.CSS(bankSearchSelector)),
-			chromedp.SendKeys(chromedp.CSS(bankSearchSelector), kb.End+strings.Repeat(kb.Backspace, current)+collapseSpace(term)),
-			chromedp.Poll[chromedp.Void](bankSearchValueIsJS(term), chromedp.WithPollingTimeout(bankSearchSettleTimeout)),
-		)
-		if _, err := steps(ctx, t); err != nil {
+		if _, err := chromedp.Poll[chromedp.Void](bankSearchValueIsJS(term), chromedp.WithPollingTimeout(bankSearchSettleTimeout))(ctx, t); err != nil {
 			return fail(err)
 		}
 		if _, err := chromedp.Poll[chromedp.Void](bankSearchAppliedJS(term), chromedp.WithPollingTimeout(bankSearchAppliedTimeout))(ctx, t); err != nil && (!isTimeoutLike(err) || ctx.Err() != nil) {
@@ -2600,6 +2659,47 @@ func bankSearchTasks(name string) chromedp.Action[chromedp.Void] {
 		}
 		return chromedp.Void{}, nil
 	}
+}
+
+// typeBankSearchTerm focuses the flagged search input and types term into it.
+// Click and SendKeys wait for the input's selector with no deadline of their
+// own, and a React remount can drop the marker (the node is replaced), which
+// would hang them for the whole context. So each attempt re-marks the input
+// first and runs the interaction under a short deadline, retrying a bounded
+// number of times on a timeout.
+func typeBankSearchTerm(ctx context.Context, t *chromedp.Target, term string) error {
+	var err error
+	for range bankSearchTypeAttempts {
+		if err = typeBankSearchTermOnce(ctx, t, term); err == nil {
+			return nil
+		}
+		if !isTimeoutLike(err) || ctx.Err() != nil {
+			return err
+		}
+	}
+	return err
+}
+
+func typeBankSearchTermOnce(ctx context.Context, t *chromedp.Target, term string) error {
+	if _, err := chromedp.Poll[chromedp.Void](markBankSearchInputJS(), chromedp.WithPollingTimeout(bankSearchRemarkTimeout))(ctx, t); err != nil {
+		return err
+	}
+	current, err := chromedp.Evaluate[int](bankSearchValueLenJS())(ctx, t)
+	if err != nil {
+		return err
+	}
+	actx, cancel := context.WithTimeout(ctx, bankSearchTypeTimeout)
+	defer cancel()
+	// chromedp.Click, not JS dispatch: SendKeys needs real focus (same as the
+	// other React inputs filled in this file). The term is typed
+	// whitespace-folded: key events cannot type a non-breaking space (it is
+	// dropped), and every comparison folds both sides.
+	steps := chromedp.Steps(
+		chromedp.Click(chromedp.CSS(bankSearchSelector)),
+		chromedp.SendKeys(chromedp.CSS(bankSearchSelector), kb.End+strings.Repeat(kb.Backspace, current)+collapseSpace(term)),
+	)
+	_, err = steps(actx, t)
+	return err
 }
 
 // bankExistsNowJS is bankExistsJS as a one-shot read of an already settled
