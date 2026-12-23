@@ -1172,7 +1172,7 @@ func TestRenameBankUI_Table(t *testing.T) {
 		{name: "open edit dialog click miss", missFirstClick: true, expectedCalls: 1, wantErr: "open edit bank dialog"},
 		{name: "wait for field", failAt: 2, expectedCalls: 2, wantErr: "wait for bank-name field"},
 		{name: "set name", failAt: 3, expectedCalls: 3, wantErr: "set bank name"},
-		{name: "save sleep", failAt: 4, expectedCalls: 4, wantErr: "save bank name"},
+		{name: "save sleep", failAt: 4, expectedCalls: 4, wantErr: "rename outcome is unknown"},
 		{name: "reopen navigate", failAt: 5, expectedCalls: 5, wantErr: "reopen renamed Item Bank"},
 	}
 	for _, tt := range tests {
