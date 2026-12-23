@@ -646,8 +646,8 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 					// The new title was already saved: do not claim the old one.
 					return Result{}, fmt.Errorf("the import succeeded: the questions are in Item Bank %q (%s); it was renamed from %q to %q but the rename could not be verified, so check its title in Canvas (%w)", bankIDFromURL(bankURL), bankURL, bankTitle, req.BankName, renameErr)
 				}
-				if errors.Is(renameErr, errAmbiguousBank) {
-					return Result{}, fmt.Errorf("the import succeeded: the questions are in Item Bank %q (%s), which is still titled %q; it was not renamed to %q because it could not be told apart from other banks with that title (%w)", bankIDFromURL(bankURL), bankURL, bankTitle, req.BankName, renameErr)
+				if errors.Is(renameErr, errAmbiguousBank) || errors.Is(renameErr, errImportedBankNotListed) {
+					return Result{}, fmt.Errorf("the import succeeded: the questions are in Item Bank %q (%s), which is still titled %q; it was not renamed to %q because it could not be identified among the banks with that title (%w); nothing was edited", bankIDFromURL(bankURL), bankURL, bankTitle, req.BankName, renameErr)
 				}
 				return Result{}, fmt.Errorf("rename Item Bank %q to %q: %w", bankTitle, req.BankName, renameErr)
 			}
@@ -1193,13 +1193,19 @@ func ensureUniqueBankVia(ctx context.Context, run chromedpRun, check func(contex
 	return ensureUniqueBankViaRun(ctx, run, name)
 }
 
+// errImportedBankNotListed means the bank the importer just filled could not be
+// found among the listed banks carrying its title, so no rename was attempted.
+var errImportedBankNotListed = errors.New("the imported bank was not found in the list")
+
 // selectRenameTarget returns the position, among the identically named rows
 // of the (searched) list, of the bank the importer is working on, so the
-// caller can click that row's edit control. With no duplicates it is 0. With
-// duplicates the bank is identified by id (bankID, from the detail page URL
-// the importer is on before renaming): each duplicate is opened in turn and
-// its route compared. Only when the bank cannot be identified does it fail with
-// the ambiguity error. A bank that never lists is left to the caller's own
+// caller can click that row's edit control. When the importer's bank id is
+// known (bankID, from the detail page URL the importer is on before renaming)
+// the bank is always identified by it, even when one row carries the title:
+// each matching row is opened in turn and its route compared, and nothing is
+// edited unless a row is proven to be the imported bank. Failing that it
+// returns the ambiguity error (several rows) or errImportedBankNotListed (one
+// row, another bank). With no id, one row is used and several are ambiguous. A bank that never lists is left to the caller's own
 // not-found handling.
 func selectRenameTarget(ctx context.Context, run chromedpRun, poll func(context.Context, string, time.Duration) (bool, error), check func(context.Context, string) (bool, error), banksURL, name, bankID string) (int, error) {
 	listed, err := poll(ctx, bankExistsJS(jsString(name)), 15*time.Second)
@@ -1210,17 +1216,27 @@ func selectRenameTarget(ctx context.Context, run chromedpRun, poll func(context.
 		return 0, err
 	}
 	n, err := bankNameCountVia(ctx, run, check, name)
-	if err != nil || n <= 1 {
+	if err != nil {
 		return 0, err
 	}
 	if bankID == "" {
+		if n <= 1 {
+			return 0, nil
+		}
 		return 0, newAmbiguousBankErr(n, name)
 	}
-	idx, err := bankIndexByID(ctx, run, banksURL, name, bankID, n)
+	// The importer's own bank is known by id, so verify it even when a single
+	// row carries the title: that row may be ANOTHER bank (the searched list can
+	// omit the imported one), and nothing must be edited until the row is
+	// proven to be the imported bank.
+	idx, err := bankIndexByID(ctx, run, banksURL, name, bankID, max(n, 1))
 	if err != nil {
 		return 0, err
 	}
 	if idx < 0 {
+		if n <= 1 {
+			return 0, fmt.Errorf("%w: the only listed bank titled %q is not Item Bank %q", errImportedBankNotListed, name, bankID)
+		}
 		return 0, newAmbiguousBankErr(n, name)
 	}
 	// The last click left the browser on a detail page: back to the searched

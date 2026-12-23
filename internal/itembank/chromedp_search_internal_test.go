@@ -843,3 +843,58 @@ func TestBankSearchAppliedJS_Chrome_EmptyStateNeedsZeroRows(t *testing.T) {
 		t.Fatal("bankSearchAppliedJS() = true on a full page holding a bank titled \"No Results Found\", want false")
 	}
 }
+
+// TestRenameBankUI_Chrome_ImportedBankNotListed: the searched list omits the
+// imported bank but holds ANOTHER bank with the package title. Nothing may be
+// edited: the other bank keeps its title and the error says so.
+func TestRenameBankUI_Chrome_ImportedBankNotListed(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	ctx := newTab(t, browserCtx)
+	banksURL := fixtureURL(srv, "/courses/7/banks", renameFixturePage(t.Name(), []renameFixtureBank{{"1", "T"}}))
+	if err := chromedp.Do(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body"))); err != nil {
+		t.Fatalf("navigate fixture: %v", err)
+	}
+	err := renameBankUI(ctx, chromedp.Do, nil, banksURL, "T", "X", "2")
+	if err == nil || !errors.Is(err, errImportedBankNotListed) || errors.Is(err, errRenameUnverified) {
+		t.Fatalf("renameBankUI() error = %v, want errImportedBankNotListed (and no rename attempted)", err)
+	}
+	var saved []renameFixtureBank
+	if err := chromedp.Do(ctx, evaluateInto(`window.banksState()`, &saved)); err != nil {
+		t.Fatalf("read saved banks: %v", err)
+	}
+	if len(saved) != 1 || saved[0].Name != "T" {
+		t.Fatalf("saved banks = %v, want the other bank still titled T", saved)
+	}
+}
+
+// TestChromedpImporterImport_RenameNotListedSaysImportSucceeded: the import
+// error names the bank and says nothing was edited.
+func TestChromedpImporterImport_RenameNotListedSaysImportSucceeded(t *testing.T) {
+	t.Parallel()
+	importer := ChromedpImporter{
+		run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
+		findBank:      func(context.Context, string) (bool, error) { return true, nil },
+		bankNameCount: oneBankNamed,
+		evalBool:      func(context.Context, string) (bool, error) { return true, nil },
+		bankItemCount: func(context.Context) (int, error) { return 0, nil },
+		bankTitle:     func(context.Context) (string, error) { return "T", nil },
+		location:      func(context.Context) (string, error) { return "https://canvas.example.edu/courses/7/banks/42", nil },
+		renameBank: func(context.Context, string, string) error {
+			return fmt.Errorf("%w: the only listed bank titled \"T\" is not Item Bank \"42\"", errImportedBankNotListed)
+		},
+	}
+	_, err := importer.Import(t.Context(), &Request{
+		BaseURL: "https://canvas.example.edu", BrowserURL: "http://127.0.0.1:9222", CourseID: "7",
+		BankName: "X", ExpectedBankName: "T", Package: "quiz.zip", OnExisting: ExistingAppend,
+	})
+	if err == nil {
+		t.Fatal("Import() error = nil, want the rename failure")
+	}
+	for _, want := range []string{"the import succeeded", `Item Bank "42"`, "banks/42", "nothing was edited"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Import() error = %q, want it to contain %q", err, want)
+		}
+	}
+}

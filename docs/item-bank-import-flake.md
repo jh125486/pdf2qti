@@ -327,6 +327,13 @@ and the name-based row helpers would use the first in the DOM.
   clicks that row's "Edit bank" control (`editBankActionNthJS`). After the
   rename it reopens the bank under its new title and checks the id again
   (`verifyOpenedBankID`), so a wrong-bank rename is reported, not silent.
+- The imported bank is always verified by id, even when a single row carries
+  the title: the searched list can omit the imported bank while holding another
+  bank with the package title, and that other bank must not be edited. Each
+  matching row is opened and its route compared before anything is edited; if
+  none is the imported bank, the rename fails without editing anything
+  (`errImportedBankNotListed`, or the ambiguity error for several rows), and
+  `Import()` says the import succeeded and gives the bank id and URL.
 - Only when the importer's own bank cannot be identified does the rename fail
   with the ambiguity error, and what `Import()` may claim depends on the stage:
   - Before the new title was saved (selecting the bank to edit, the dialog):
