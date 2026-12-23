@@ -268,7 +268,7 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 	if req.BankName, nameErr = NormalizeBankName(req.BankName); nameErr != nil {
 		return Result{}, nameErr
 	}
-	req.ExpectedBankName = collapseSpace(req.ExpectedBankName)
+	req.ExpectedBankName = strings.TrimSpace(req.ExpectedBankName)
 	base, err := url.Parse(req.BaseURL)
 	if err != nil || base.Scheme == "" || base.Host == "" {
 		return Result{}, fmt.Errorf("invalid Canvas base URL %q", req.BaseURL)
@@ -328,6 +328,26 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 	if findErr != nil {
 		return Result{}, fmt.Errorf("find Item Bank: %w", findErr)
 	}
+	if c.findBank == nil {
+		// Judge existence only from a searched list that looks settled, and
+		// re-read it AFTER settling: an exact-name row can arrive after the
+		// existence poll above gave up, and the existing-bank policy below must
+		// see the current result, or a bank would be created twice (even with
+		// --on-existing=fail). With 50+ matches the exact-name bank can also
+		// sit on a page that is never shown, hence the failure when the list
+		// never settles.
+		poll := func(ctx context.Context, js string, d time.Duration) (bool, error) {
+			return c.evaluatePollBool(ctx, run, js, d)
+		}
+		if err := awaitSearchSettled(browser, poll, req.BankName); err != nil {
+			return Result{}, fmt.Errorf("find Item Bank: %w", err)
+		}
+		if nowFound, err := c.evaluateBool(browser, run, bankExistsNowJS(name)); err != nil {
+			return Result{}, fmt.Errorf("find Item Bank: %w", err)
+		} else if nowFound {
+			found = true
+		}
+	}
 	if found && req.OnExisting == ExistingFail {
 		return Result{}, fmt.Errorf("item bank %q already exists (use --on-existing=append)", req.BankName)
 	}
@@ -335,16 +355,6 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 		// Identically named banks cannot be told apart by name: the row
 		// helpers would import into whichever is first in the DOM.
 		if err := c.ensureUniqueBank(browser, run, req.BankName); err != nil {
-			return Result{}, fmt.Errorf("find Item Bank: %w", err)
-		}
-	}
-	if !found && c.findBank == nil {
-		// A missing exact match is only permission to create if the searched
-		// list is settled: with 50+ matches the exact-name bank can sit on a
-		// page that is never shown, and creating then would duplicate it.
-		if err := awaitSearchSettled(browser, func(ctx context.Context, js string, d time.Duration) (bool, error) {
-			return c.evaluatePollBool(ctx, run, js, d)
-		}, req.BankName); err != nil {
 			return Result{}, fmt.Errorf("find Item Bank: %w", err)
 		}
 	}
@@ -616,11 +626,14 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 		if titleErr != nil {
 			return Result{}, fmt.Errorf("read Item Bank title: %w", titleErr)
 		}
-		bankTitle = collapseSpace(bankTitle)
+		// Keep the title exactly as the page renders it (only trimmed): it is
+		// what the list's rows and edit controls carry, so it is what the
+		// rename addresses. Folding is for comparison only.
+		bankTitle = strings.TrimSpace(bankTitle)
 		if bankTitle == "" {
 			return Result{}, fmt.Errorf("imported Item Bank title is empty")
 		}
-		if bankTitle != req.ExpectedBankName {
+		if collapseSpace(bankTitle) != collapseSpace(req.ExpectedBankName) {
 			return Result{}, fmt.Errorf("imported Item Bank title = %q, want %q", bankTitle, req.ExpectedBankName)
 		}
 		// Canvas names a New Quizzes Item Bank after the imported QTI
@@ -1113,7 +1126,7 @@ func bankRowButtonsJS(nameLiteral string) string {
 		const headerOf = ` + bankHeaderRowFnJS + `;
 		return Array.from(document.querySelectorAll('button')).filter(b => {
 			const tr = b.closest('tr');
-			return tr && b.innerText.trim() === ` + nameLiteral + ` && !b.closest('thead') && tr !== headerOf(tr.closest('table')) && b === tr.querySelector('button');
+			return tr && ` + foldSpaceJS + `(b.innerText) === ` + foldSpaceJS + `(` + nameLiteral + `) && !b.closest('thead') && tr !== headerOf(tr.closest('table')) && b === tr.querySelector('button');
 		});
 	})()`
 }
@@ -1958,7 +1971,7 @@ func markQuestionCountInputJS() string {
 
 const (
 	quizTitleSelector = `input[name="name"], input[aria-label*="Assignment Name" i], input[placeholder*="Assignment Name" i]`
-	bankTitleJS       = `(() => { const h = document.querySelector('h1'); return h ? ` + foldSpaceJS + `(h.innerText) : ''; })()`
+	bankTitleJS       = `(() => { const h = document.querySelector('h1'); return h ? h.innerText.trim() : ''; })()`
 	// Live-confirmed: the engine-choice dialog's radio label reads "New
 	// Quizzes/Surveys", not a bare "New Quizzes" — the exact-equality match
 	// this used to use never matched it, so the radio was never selected,
@@ -2059,10 +2072,10 @@ func interpretEngineChoiceResult(outcome string) error {
 // bankTitleMatchesJS is true once the page heading equals title after the same
 // whitespace folding collapseSpace applies in Go (runs of whitespace, including
 // non-breaking spaces, become one space; JS \s lacks U+0085, so it is added),
-// so a package title such as "Chapter\u00a01" matches its rendered heading.
-// title must already be folded with collapseSpace.
+// applied to BOTH sides, so a package title such as "Chapter\u00a01" matches
+// its rendered heading however either is spelled.
 func bankTitleMatchesJS(title string) string {
-	return `(() => { const h = document.querySelector('h1'); return Boolean(h && ` + foldSpaceJS + `(h.innerText) === ` + jsString(title) + `); })()`
+	return `(() => { const h = document.querySelector('h1'); return Boolean(h && ` + foldSpaceJS + `(h.innerText) === ` + foldSpaceJS + `(` + jsString(title) + `)); })()`
 }
 
 // foldSpaceJS is a JS function expression equivalent to collapseSpace.
@@ -2084,7 +2097,7 @@ const foldSpaceJS = `(s => s.replace(/[\s\u0085]+/g, ' ').trim())`
 // text like a sort label is tolerated (index 2 when the header can't be
 // found). Row lookup uses the shared bankRowButtonFinderJS (body rows only), so a
 // bank literally named "Questions" can't match the header button, and the cell must be digits and commas only
-// (never a prefix parse). Matching is exact (innerText.trim() ===), never
+// (never a prefix parse). Matching is exact on whitespace-folded text (see foldSpaceJS), never
 // substring, like clickBankRowJS and bankExistsJS: "Chapter 1" must not match
 // "Chapter 11".
 func bankListQuestionCountJS(primary, fallback string) string {
@@ -2213,7 +2226,7 @@ func editBankActionJS(title string) string { return editBankActionNthJS(title, 0
 func editBankActionNthJS(title string, n int) string {
 	return clickJS(`Array.from(document.querySelectorAll(` + jsString(strings.Join(buttonOrLinkTags, ",")) + `)).filter(el => {
 			const tr = el.closest('tr');
-			return el.innerText.trim() === ` + jsString("Edit bank "+title) + ` && !(tr && el === tr.querySelector('button'));
+			return ` + foldSpaceJS + `(el.innerText) === ` + foldSpaceJS + `(` + jsString("Edit bank "+title) + `) && !(tr && el === tr.querySelector('button'));
 		})[` + strconv.Itoa(n) + `]`)
 }
 
@@ -2378,7 +2391,7 @@ func bankSearchValueLenJS() string {
 func bankSearchValueIsJS(term string) string {
 	return `(() => {
 		const i = document.querySelector('` + bankSearchSelector + `');
-		return Boolean(i) && i.value === ` + jsString(term) + `;
+		return Boolean(i) && ` + foldSpaceJS + `(i.value) === ` + foldSpaceJS + `(` + jsString(term) + `);
 	})()`
 }
 
@@ -2399,13 +2412,13 @@ func bankSearchAppliedJS(term string) string {
 		// No marked search box (the supported fallback for a list with no box):
 		// the only acceptable evidence is a confirmed single page.
 		if (!i) { return ` + bankSingleListPageJS + `; }
-		if (i.value !== ` + jsString(term) + `) { return false; }
+		if (` + foldSpaceJS + `(i.value) !== ` + foldSpaceJS + `(` + jsString(term) + `)) { return false; }
 		const names = ` + bankBodyNameButtonsExpr + `;
 		// The empty state counts only with zero bank rows, so a bank whose
 		// title contains "No Results Found" cannot pass for it.
 		if (names.length === 0 && ` + bankNoResultsJS + `) { return true; }
-		const q = ` + jsString(term) + `.toLowerCase();
-		return names.length > 0 && names.length < ` + bankListPageSizeStr + ` && names.every(b => b.innerText.toLowerCase().includes(q));
+		const q = ` + foldSpaceJS + `(` + jsString(term) + `).toLowerCase();
+		return names.length > 0 && names.length < ` + bankListPageSizeStr + ` && names.every(b => ` + foldSpaceJS + `(b.innerText).toLowerCase().includes(q));
 	})()`
 }
 
@@ -2558,9 +2571,11 @@ func bankSearchTasks(name string) chromedp.Action[chromedp.Void] {
 		}
 		steps := chromedp.Steps(
 			// chromedp.Click, not JS dispatch: SendKeys needs real focus
-			// (same as the other React inputs filled in this file).
+			// (same as the other React inputs filled in this file). The term is
+			// typed whitespace-folded: key events cannot type a non-breaking
+			// space (it is dropped), and every comparison folds both sides.
 			chromedp.Click(chromedp.CSS(bankSearchSelector)),
-			chromedp.SendKeys(chromedp.CSS(bankSearchSelector), kb.End+strings.Repeat(kb.Backspace, current)+term),
+			chromedp.SendKeys(chromedp.CSS(bankSearchSelector), kb.End+strings.Repeat(kb.Backspace, current)+collapseSpace(term)),
 			chromedp.Poll[chromedp.Void](bankSearchValueIsJS(term), chromedp.WithPollingTimeout(bankSearchSettleTimeout)),
 		)
 		if _, err := steps(ctx, t); err != nil {
@@ -2571,6 +2586,12 @@ func bankSearchTasks(name string) chromedp.Action[chromedp.Void] {
 		}
 		return chromedp.Void{}, nil
 	}
+}
+
+// bankExistsNowJS is bankExistsJS as a one-shot read of an already settled
+// list (a distinct expression, so a caller can tell it from the polled one).
+func bankExistsNowJS(name string) string {
+	return `!!(` + bankExistsJS(name) + `)`
 }
 
 func jsString(s string) string { return fmt.Sprintf("%q", s) }

@@ -466,7 +466,7 @@ function edit(bank) {
 }
 function render() {
   rows.innerHTML = '';
-  state().filter(b => b.name.toLowerCase().includes(filter)).forEach(b => {
+  state().filter(b => b.name.replace(/\u00a0/g, ' ').toLowerCase().includes(filter.replace(/\u00a0/g, ' '))).forEach(b => {
     const tr = document.createElement('tr');
     tr.innerHTML = '<td><button class="n"></button></td><td>Jan 1</td><td>3</td><td><button class="e"></button></td>';
     tr.querySelector('.n').textContent = b.name;
@@ -705,15 +705,16 @@ func TestBankTitleMatchesJS_Chrome(t *testing.T) {
 		name, heading, title string
 		want                 bool
 	}{
-		{name: "nbsp in heading", heading: "Chapter&nbsp;1", title: collapseSpace("Chapter\u00a01"), want: true},
-		{name: "nbsp run in heading", heading: "  Chapter&nbsp;&nbsp; 1 ", title: collapseSpace("Chapter  1"), want: true},
+		{name: "raw nbsp title, nbsp heading", heading: "Chapter&nbsp;1", title: "Chapter\u00a01", want: true},
+		{name: "folded title, nbsp heading", heading: "Chapter&nbsp;1", title: "Chapter 1", want: true},
+		{name: "nbsp run in heading", heading: "  Chapter&nbsp;&nbsp; 1 ", title: "Chapter 1", want: true},
 		{name: "plain", heading: "Chapter 1", title: "Chapter 1", want: true},
 		{name: "different title", heading: "Chapter&nbsp;2", title: "Chapter 1", want: false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := newTab(t, browserCtx)
-			var got, read bool
+			var got bool
 			url := fixtureURL(srv, "/courses/7/banks/42", "<!doctype html><body><h1>"+tt.heading+"</h1></body>")
 			if err := chromedp.Do(ctx, chromedp.Navigate(url), chromedp.WaitReady(chromedp.CSS("body")), evaluateInto(bankTitleMatchesJS(tt.title), &got)); err != nil {
 				t.Fatalf("evaluate: %v", err)
@@ -721,15 +722,73 @@ func TestBankTitleMatchesJS_Chrome(t *testing.T) {
 			if got != tt.want {
 				t.Fatalf("bankTitleMatchesJS(%q) = %v, want %v", tt.title, got, tt.want)
 			}
-			var title string
-			if err := chromedp.Do(ctx, evaluateInto(bankTitleJS, &title)); err != nil {
-				t.Fatalf("read title: %v", err)
-			}
-			read = title == collapseSpace(title)
-			if !read {
-				t.Fatalf("bankTitleJS = %q, want it already folded", title)
-			}
 		})
+	}
+}
+
+// TestRenameBankUI_Chrome_NBSPTitle runs the whole rename path (search, find
+// the row, edit, save, reopen) for a title containing a non-breaking space,
+// addressed with the raw title as the page renders it; the row and edit
+// matchers also accept the folded spelling.
+func TestRenameBankUI_Chrome_NBSPTitle(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	ctx := newTab(t, browserCtx)
+	banksURL := fixtureURL(srv, "/courses/7/banks", renameFixturePage(t.Name(), []renameFixtureBank{{"1", "Chapter\u00a01"}, {"2", "Other"}}))
+	if err := chromedp.Do(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body"))); err != nil {
+		t.Fatalf("navigate fixture: %v", err)
+	}
+	if err := renameBankUI(ctx, chromedp.Do, nil, banksURL, "Chapter\u00a01", "Chapter 1", "1"); err != nil {
+		t.Fatalf("renameBankUI() error = %v", err)
+	}
+	var saved []renameFixtureBank
+	if err := chromedp.Do(ctx, evaluateInto(`window.banksState()`, &saved)); err != nil {
+		t.Fatalf("read saved banks: %v", err)
+	}
+	if len(saved) != 2 || saved[0].Name != "Chapter 1" || saved[1].Name != "Other" {
+		t.Fatalf("saved banks = %q, want bank 1 renamed to the plain-space title", saved)
+	}
+	// The folded spelling finds the NBSP row too.
+	var exists bool
+	if err := chromedp.Do(ctx, chromedp.Navigate(fixtureURL(srv, "/courses/7/banks", renameFixturePage(t.Name()+"b", []renameFixtureBank{{"1", "Chapter\u00a01"}}))), chromedp.WaitReady(chromedp.CSS("body")), evaluateInto(bankExistsJS(jsString("Chapter 1")), &exists)); err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	if !exists {
+		t.Fatal("bankExistsJS(\"Chapter 1\") = false against a row titled with a non-breaking space")
+	}
+}
+
+// TestChromedpImporterImport_ExistsAfterSettling: the exact-name row only
+// shows up in the re-read after the list settled (after the initial existence
+// poll gave up). The existing-bank policy must use that result: nothing is
+// created, and the fail policy reports the bank as existing.
+func TestChromedpImporterImport_ExistsAfterSettling(t *testing.T) {
+	t.Parallel()
+	wantCreateDialogJS := clickTextJS(buttonOrLinkTags, "Create Bank", false)
+	importer := ChromedpImporter{
+		run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
+		bankNameCount: oneBankNamed,
+		evalBool: func(_ context.Context, js string) (bool, error) {
+			switch js {
+			case bankExistsJS(jsString("Bank")):
+				return false, nil // initial poll: not there yet
+			case bankSearchStableJS("Bank"):
+				return true, nil
+			case bankExistsNowJS(jsString("Bank")):
+				return true, nil // arrived while settling
+			case wantCreateDialogJS:
+				return true, errors.New("must not create: the bank exists")
+			}
+			return true, nil
+		},
+	}
+	_, err := importer.Import(t.Context(), &Request{
+		BaseURL: "https://canvas.example.edu", BrowserURL: "http://127.0.0.1:9222", CourseID: "7",
+		BankName: "Bank", Package: "quiz.zip", OnExisting: ExistingFail,
+	})
+	if err == nil || !strings.Contains(err.Error(), `item bank "Bank" already exists`) {
+		t.Fatalf("Import() error = %v, want the already-exists error", err)
 	}
 }
 
@@ -756,6 +815,8 @@ func TestChromedpImporterImport_UnsettledSearchDoesNotCreate(t *testing.T) {
 				bankNameCount: oneBankNamed,
 				evalBool: func(_ context.Context, js string) (bool, error) {
 					switch js {
+					case bankExistsNowJS(jsString("Bank")):
+						return false, nil
 					case bankExistsJS(jsString("Bank")):
 						// Absent on the initial check, visible after creation.
 						existsCalls++

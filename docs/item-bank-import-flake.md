@@ -366,14 +366,28 @@ and the name-based row helpers would use the first in the DOM.
   Ambiguity detection is best-effort.
 
 Names with odd whitespace: the list's rendered text collapses runs of
-whitespace, so a name containing them could never match its own row.
+whitespace, so a requested name containing them could never match its own row.
 `--bank-name` (and `Import`) are trimmed and rejected if they contain runs of
-whitespace or non-space whitespace (`NormalizeBankName`); the package title
-(`ExpectedBankName`) and the title read back from the page are both collapsed
-the same way before they are compared. The fold is the same on both sides:
-`collapseSpace` in Go and `foldSpaceJS` in the page (runs of whitespace,
-including non-breaking spaces, become one space), so a package title such as
-"Chapter\u00a01" matches its rendered heading.
+whitespace or non-space whitespace (`NormalizeBankName`). Titles that come from
+the package or the page (`ExpectedBankName`, the heading read back) are NOT
+rewritten: the title is kept exactly as Canvas renders it (trimmed only), and
+that raw title is what the search box, row lookups and edit controls address.
+Folding is used for comparison only, on both sides: `collapseSpace` in Go and
+`foldSpaceJS` in the page (runs of whitespace, including non-breaking spaces,
+become one space) in the heading check and in the row/edit matchers, so a
+package titled "Chapter\u00a01" is found whether it is spelled with the
+non-breaking space or a plain one. The one exception is typing into the search
+box: key events cannot type a non-breaking space (chromedp drops it), so the
+term is typed folded, with plain spaces, and the typed-value and results checks
+fold both sides. Whether Canvas's own search matches a plain-space term against
+a title containing a non-breaking space has not been verified live; if it does
+not, such a bank is not found through the search.
+
+Existence is judged after settling: the initial existence poll can give up
+before an exact-name row arrives, so `Import()` waits for the searched list to
+settle and then re-reads existence once (`bankExistsNowJS`); the existing-bank
+policy (fail/append) and the uniqueness check use that current result, and a
+bank is created only when the settled re-read still shows no exact-name row.
 
 No search box yet (a course with zero banks may render none, or it can appear
 late): after the 10s locate wait the search keeps waiting, up to 30s more, for

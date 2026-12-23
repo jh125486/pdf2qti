@@ -105,6 +105,10 @@ func TestChromedpImporterImport_Table(t *testing.T) { //nolint:gocyclo // table 
 				// visibility check), so it's exercised through this same hook
 				// rather than a separate findBank hook.
 				evalBool: func(_ context.Context, js string) (bool, error) {
+					if js == bankExistsNowJS(`"Bank"`) {
+						// The settled re-read agrees with the initial poll.
+						return tt.existing, tt.findErr
+					}
 					if js == wantVisibilityJS {
 						// The initial existence poll and the post-create
 						// visibility poll send the exact same
@@ -552,6 +556,9 @@ func TestChromedpImporterImport_RecoversFromUploadTimeout(t *testing.T) {
 					wantExistsJS := bankExistsJS(`"Bank"`)
 					existsCalls := 0
 					return func(_ context.Context, js string) (bool, error) {
+						if js == bankExistsNowJS(`"Bank"`) {
+							return false, nil
+						}
 						if js == wantExistsJS {
 							existsCalls++
 							return existsCalls > 1, nil
@@ -763,7 +770,7 @@ func TestClickTextJS_ExactVsSubstringBankNameMatch(t *testing.T) {
 	})
 	// The bank-name click site (clickBankRowJS) must generate exact (===)
 	// matching, so a regression back to substring is caught here specifically.
-	if got := clickBankRowJS(target, ""); !strings.Contains(got, "b.innerText.trim() === "+jsString(target)) {
+	if got := clickBankRowJS(target, ""); !strings.Contains(got, foldSpaceJS+"(b.innerText) === "+foldSpaceJS+"("+jsString(target)+")") {
 		t.Fatalf("clickBankRowJS(%q, \"\") = %q, want an exact-equality (===) comparison", target, got)
 	}
 }
@@ -1264,7 +1271,7 @@ func TestBankListQuestionCountJS_Table(t *testing.T) {
 			got := bankListQuestionCountJS(tt.primary, tt.fallback)
 			for _, want := range []string{
 				bankRowButtonFinderJS(jsString(tt.primary)),
-				"b.innerText.trim() === " + jsString(tt.primary),
+				foldSpaceJS + "(b.innerText) === " + foldSpaceJS + "(" + jsString(tt.primary) + ")",
 				"b.closest('tr')",
 				".toLowerCase().startsWith('questions')",
 				"!b.closest('thead')",
@@ -1277,7 +1284,7 @@ func TestBankListQuestionCountJS_Table(t *testing.T) {
 					t.Fatalf("bankListQuestionCountJS(%q, %q) = %q, want it to contain %q", tt.primary, tt.fallback, got, want)
 				}
 			}
-			if tt.fallback != "" && !strings.Contains(got, "b.innerText.trim() === "+jsString(tt.fallback)) {
+			if tt.fallback != "" && !strings.Contains(got, foldSpaceJS+"(b.innerText) === "+foldSpaceJS+"("+jsString(tt.fallback)+")") {
 				t.Fatalf("bankListQuestionCountJS(%q, %q) = %q, want an exact match on the fallback name", tt.primary, tt.fallback, got)
 			}
 			if strings.Contains(got, "includes(") || strings.Contains(got, "indexOf(") {
@@ -1336,7 +1343,7 @@ func TestEditBankActionJS_Table(t *testing.T) {
 			t.Parallel()
 			got := editBankActionJS(tt.title)
 			for _, want := range []string{
-				"el.innerText.trim() === " + jsString("Edit bank "+tt.title),
+				foldSpaceJS + "(el.innerText) === " + foldSpaceJS + "(" + jsString("Edit bank "+tt.title) + ")",
 				"el === tr.querySelector('button')",
 			} {
 				if !strings.Contains(got, want) {
