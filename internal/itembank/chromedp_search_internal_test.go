@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1072,29 +1073,42 @@ func TestChromedpImporterImport_RenameStageMessages(t *testing.T) {
 }
 
 // TestBankSearchTasks_Chrome_MarkerDroppedByRemount: a remount drops the
-// search input's marker right after it is set. The click and typing run under
-// a short deadline and re-mark the input, so the search still completes
+// search input's marker right after it is set (once, or twice in a row). The
+// click and typing run under a short deadline, time out on the missing
+// selector, and the retry re-marks the input, so the search still completes
 // instead of hanging for the whole context.
 func TestBankSearchTasks_Chrome_MarkerDroppedByRemount(t *testing.T) {
 	t.Parallel()
 	browserCtx := startBankChrome(t)
 	srv := fixtureServer(t)
-	ctx, cancel := context.WithTimeout(newTab(t, browserCtx), 90*time.Second)
-	t.Cleanup(cancel)
-	page := strings.Replace(bankFixturePage([]fixtureBank{{"Zed", "1"}, {"Other", "2"}}, bankFixtureOpts{renderDelay: 50}), "</body>", `<script>
+	for _, tt := range []struct {
+		name  string
+		drops int
+	}{
+		{name: "marker dropped once: one retry", drops: 1},
+		{name: "marker dropped twice: two retries", drops: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(newTab(t, browserCtx), 90*time.Second)
+			t.Cleanup(cancel)
+			page := strings.Replace(bankFixturePage([]fixtureBank{{"Zed", "1"}, {"Other", "2"}}, bankFixtureOpts{renderDelay: 50}), "</body>", `<script>
 const input = document.getElementById('s');
+let drops = `+strconv.Itoa(tt.drops)+`;
 const obs = new MutationObserver(() => {
-  if (input.hasAttribute('data-pdf2qti-bank-search')) { input.removeAttribute('data-pdf2qti-bank-search'); obs.disconnect(); }
+  if (drops > 0 && input.hasAttribute('data-pdf2qti-bank-search')) { drops--; input.removeAttribute('data-pdf2qti-bank-search'); }
 });
 obs.observe(input, {attributes: true});
 </script></body>`, 1)
-	url := fixtureURL(srv, "/courses/7/banks", page)
-	if err := chromedp.Do(ctx, chromedp.Navigate(url), chromedp.WaitReady(chromedp.CSS("body")), bankSearchTasks("Zed")); err != nil {
-		t.Fatalf("bankSearchTasks() error = %v, want the search to complete after re-marking", err)
-	}
-	var value string
-	if err := chromedp.Do(ctx, evaluateInto(`document.getElementById('s').value`, &value)); err != nil || value != "Zed" {
-		t.Fatalf("search value = %q, %v; want %q", value, err, "Zed")
+			url := fixtureURL(srv, "/courses/7/banks", page)
+			if err := chromedp.Do(ctx, chromedp.Navigate(url), chromedp.WaitReady(chromedp.CSS("body")), bankSearchTasks("Zed")); err != nil {
+				t.Fatalf("bankSearchTasks() error = %v, want the search to complete after re-marking", err)
+			}
+			var value string
+			if err := chromedp.Do(ctx, evaluateInto(`document.getElementById('s').value`, &value)); err != nil || value != "Zed" {
+				t.Fatalf("search value = %q, %v; want %q", value, err, "Zed")
+			}
+		})
 	}
 }
 
@@ -1112,6 +1126,7 @@ func TestRecoverStuckImport_BankID(t *testing.T) {
 		want      bool
 	}{
 		{name: "opened bank is the imported one", wantID: "42", openedURL: "https://c.example.edu/courses/7/banks/42", dupes: 1, want: true},
+		{name: "duplicates present, opened bank is the imported one", wantID: "42", openedURL: "https://c.example.edu/courses/7/banks/42", dupes: 2, want: true},
 		{name: "opened bank is a stranded duplicate", wantID: "42", openedURL: "https://c.example.edu/courses/7/banks/99", dupes: 2, want: false},
 		{name: "no id, unique name", wantID: "", openedURL: "https://c.example.edu/courses/7/banks/99", dupes: 1, want: true},
 		{name: "no id, duplicate name under the searched title", wantID: "", openedURL: "https://c.example.edu/courses/7/banks/99", dupes: 2, want: false},

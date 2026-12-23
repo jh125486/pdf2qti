@@ -155,13 +155,17 @@ func isTimeoutLike(err error) bool {
 // Sleep()s between steps — call it ~235-255s. 300s leaves real headroom
 // (~45-65s) above that worst case. The Banks-list searches add up to four
 // more worst-case runs of bankSearchWorstCase each (the normal create-and-
-// rename path: initial check, post-create check, rename old title, rename new
-// title), so the budget is base + 4*bankSearchWorstCase.
+// rename path: initial check, post-create check, rename old title, the return
+// visit after the id check, and the post-rename reopen, plus one extra visit
+// per tied row), so the budget is base + importSearchVisits*bankSearchWorstCase.
+// importSearchVisits is how many searched Banks-list visits Import() budgets
+// for: initial check, post-create check, the rename's old-title visit, one tied
+// row opened by id (bankIndexByID visits one more list per extra tied row) and
+// its return visit, and the post-rename reopen.
+const importSearchVisits = 6
+
 func importTimeout(expectedItemCount int) time.Duration {
-	// Up to four searches of the Banks list run on this budget (the normal
-	// create-and-rename path: initial check, post-create check, and the two
-	// renameBankUI visits), each up to bankSearchWorstCase.
-	const base = 300*time.Second + 4*bankSearchWorstCase
+	const base = 300*time.Second + importSearchVisits*bankSearchWorstCase
 	if expectedItemCount <= 20 {
 		return base
 	}
@@ -543,7 +547,12 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 	if !opened {
 		return Result{}, fmt.Errorf("open Item Bank %q: bank not found in list", req.BankName)
 	}
-	if err := run(browser, chromedp.WaitVisible(chromedp.CSS(`button[data-popover-trigger="true"]`))); err != nil {
+	// The detail route is awaited together with the actions button: right after
+	// the click the page can still be the list, which has no bank id.
+	if err := run(browser,
+		chromedp.Poll[chromedp.Void](bankDetailRouteJS, chromedp.WithPollingTimeout(15*time.Second)),
+		chromedp.WaitVisible(chromedp.CSS(`button[data-popover-trigger="true"]`)),
+	); err != nil {
 		return Result{}, fmt.Errorf("wait for Item Bank actions: %w", err)
 	}
 	// The bank the import is filling, by id, before anything is uploaded: the
@@ -1295,7 +1304,7 @@ func selectRenameTarget(ctx context.Context, run chromedpRun, poll func(context.
 		return 0, err
 	}
 	if again != max(n, 1) {
-		return 0, newAmbiguousBankErr(again, name)
+		return 0, fmt.Errorf("%w: the banks titled %q changed between visits (%d matching rows, then %d)", errAmbiguousBank, name, max(n, 1), again)
 	}
 	return idx, nil
 }
@@ -1580,12 +1589,17 @@ func (c ChromedpImporter) openRecoveredBank(ctx context.Context, run chromedpRun
 }
 
 // pollBankItemCountAttemptTimeout bounds one pollBankItemCount attempt: the
-// fresh navigation and search (typically a few seconds, up to 70s when
-// the search box is slow), the 30s count poll, and opening the bank.
+// fresh navigation and search (typically a few seconds, up to about 125s when
+// the search box is slow; bankSearchWorstCase, 123s, is a conservative bound),
+// the 30s count poll, and opening the bank. 200s covers that bound (about
+// 123 + 30 + 15 + a few seconds of settles).
 const pollBankItemCountAttemptTimeout = 200 * time.Second
 
 // recoverStuckImportTimeout bounds the whole recovery check; see
-// recoverReadAttempts for how it is spent.
+// recoverReadAttempts for how it is spent. 240s covers the first search at its
+// bound (123s) plus the read loop; a second search at its bound would not fit,
+// but that needs the search box to be slow twice in a row, and the loop's other
+// failures end it early.
 const recoverStuckImportTimeout = 240 * time.Second
 
 const (
@@ -1593,7 +1607,7 @@ const (
 	// (recoverStuckImportTimeout): each attempt costs up to recoverReadInterval
 	// plus the one-second settle inside stableBankItemCount, so 10 attempts use
 	// roughly 40 seconds. The initial navigation (about three seconds) and every
-	// re-navigation add a search (typically a few seconds; up to about 40s in
+	// re-navigation add a search (typically a few seconds; up to about 125s in
 	// the worst case, which the generous budget absorbs, as the loop's other
 	// failures end it early), and the final reopen needs room too.
 	recoverReadAttempts = 10
@@ -2414,7 +2428,7 @@ const (
 	// bankSearchWorstCase is the longest one searched list visit can take: the
 	// box located only at the very end of the fallback wait (10s + 30s), then
 	// typing (10s) and the filtered results (20s), then the stable-list check
-	// of the uniqueness checks (20s) = 90s.
+	// of the uniqueness checks (20s), plus up to three typing attempts (3 x (5s + 6s) = 33s) = 123s.
 	bankSearchWorstCase = bankSearchLocateTimeout + bankSearchNoBoxTimeout + bankSearchSettleTimeout + bankSearchAppliedTimeout + bankSearchSettledWait + bankSearchTypeAttempts*(bankSearchRemarkTimeout+bankSearchTypeTimeout)
 	// bankSearchTypeAttempts, bankSearchRemarkTimeout and bankSearchTypeTimeout
 	// bound typing into the search box: up to this many attempts, each
