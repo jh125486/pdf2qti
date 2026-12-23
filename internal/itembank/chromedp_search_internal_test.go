@@ -171,6 +171,7 @@ type fixtureBank struct {
 type bankFixtureOpts struct {
 	noSearchBox bool // zero-bank course: no search input rendered
 	renderDelay int  // ms before a search re-renders the list (the old list stays meanwhile)
+	stagedMS    int  // when > 0, a search first renders only the first match, and the rest this many ms later
 	lateBox     int  // ms before the search box is added to the page (0: present from the start)
 }
 
@@ -211,7 +212,13 @@ document.getElementById('none').hidden = true;
 function wire(box) {
   box.addEventListener('input', e => {
     const q = e.target.value.toLowerCase();
-    setTimeout(() => render(all.filter(n => n.name.toLowerCase().includes(q)).slice(0, 50)), ` + fmt.Sprint(o.renderDelay) + `);
+    const hits = all.filter(n => n.name.toLowerCase().includes(q)).slice(0, 50);
+    if (` + fmt.Sprint(o.stagedMS) + ` > 0) {
+      setTimeout(() => render(hits.slice(0, 1)), ` + fmt.Sprint(o.renderDelay) + `);
+      setTimeout(() => render(hits), ` + fmt.Sprint(o.renderDelay+o.stagedMS) + `);
+    } else {
+      setTimeout(() => render(hits), ` + fmt.Sprint(o.renderDelay) + `);
+    }
   });
 }
 const box = document.getElementById('s');
@@ -587,15 +594,17 @@ func TestChromedpImporterEnsureUniqueBank_Chrome_StalePage(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		banks   []fixtureBank
+		opts    bankFixtureOpts
 		wantErr string
 	}{
-		{name: "full page of matches hides the duplicate: refused", banks: full, wantErr: "could not confirm the searched Banks list"},
-		{name: "settled short result list shows the duplicate", banks: short, wantErr: `ambiguous: 2 banks named "ZZ Dup"`},
+		{name: "full page of matches hides the duplicate: refused", banks: full, opts: bankFixtureOpts{renderDelay: 1500}, wantErr: "could not confirm the searched Banks list"},
+		{name: "settled short result list shows the duplicate", banks: short, opts: bankFixtureOpts{renderDelay: 1500}, wantErr: `ambiguous: 2 banks named "ZZ Dup"`},
+		{name: "staged render: first match alone, duplicate 1s later", banks: short, opts: bankFixtureOpts{renderDelay: 300, stagedMS: 1000}, wantErr: `ambiguous: 2 banks named "ZZ Dup"`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := newTab(t, browserCtx)
-			banksURL := fixtureURL(srv, "/courses/7/banks", bankFixturePage(tt.banks, bankFixtureOpts{renderDelay: 1500}))
+			banksURL := fixtureURL(srv, "/courses/7/banks", bankFixturePage(tt.banks, tt.opts))
 			if err := chromedp.Do(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body")), bankSearchTasks("ZZ Dup")); err != nil {
 				t.Fatalf("search: %v", err)
 			}

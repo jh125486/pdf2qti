@@ -342,10 +342,16 @@ and the name-based row helpers would use the first in the DOM.
   duplicate that sits on page 2, so the "applied" predicate
   (`bankSearchAppliedJS`) accepts only the no-results state or a result list of
   fewer than a page (50) of rows that all contain the term; a full page of
-  matches never settles, and the uniqueness check then fails safely with
-  "could not confirm the searched Banks list is current and complete" rather
-  than counting the visible rows. A settled shorter list does show the
-  duplicate and gives the ambiguity error.
+  matches never settles. No Canvas completion signal for the filtered list is
+  known (and none can be verified offline), so a list rendered in stages could
+  show a partial page before a duplicate row appears. The mitigation is a
+  stability check (`bankSearchStableJS`): the settled check passes only when
+  the same set of row names (or the same no-results state) has been observed
+  for 1.2s, with the input still equal to the term; any change restarts the
+  window. If the list does not settle before the timeout (15s), the uniqueness
+  check fails safely with "could not confirm the searched Banks list is
+  current and complete" rather than counting the visible rows. A settled
+  shorter list does show the duplicate and gives the ambiguity error.
 
 Names with odd whitespace: the list's rendered text collapses runs of
 whitespace, so a name containing them could never match its own row.
@@ -365,12 +371,14 @@ rows (the page size), or the page shows an explicit empty state
 apostrophe, is a guess, since the real one has not been seen). If neither is
 established it fails.
 
-Timing: the search adds typically a few seconds per list visit; the worst case
-is 40s (10s locate + 10s typed value + 20s results, or 10s + 30s without a
-box). `importTimeout` adds four worst-case searches, the normal create-and-
-rename path: the initial check, the post-create check, and the two
-`renameBankUI` visits (old title, new title). `pollBankItemCount`'s
-per-attempt budget is 120s and `recoverStuckImport`'s is 150s.
+Timing: the search adds typically a few seconds per list visit. The worst
+case of one visit is 85s: the box only located at the very end of the fallback
+wait (10s locate + 30s wait for the box or single-page evidence), then typing
+(10s) and the filtered results (20s), then, on the uniqueness-checking visits,
+the stable-list check (15s). `importTimeout` adds four worst-case visits (the
+normal create-and-rename path: the initial check, the post-create check, and
+the two `renameBankUI` visits). `pollBankItemCount`'s per-attempt budget is
+200s and `recoverStuckImport`'s is 150s.
 
 Not covered: the quiz builder's "select Item Bank" picker dialog (the
 `CreateRandomQuiz` step that clicks the bank's entry with

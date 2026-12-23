@@ -1303,11 +1303,12 @@ func openUniqueBank(ctx context.Context, run chromedpRun, poll func(context.Cont
 var errListNotConfirmed = errors.New("could not confirm the searched Banks list is current and complete (a full page of matches may hide further banks)")
 
 // awaitSearchSettled waits for the searched list to be the final, complete
-// result for name (bankSearchAppliedJS), so a count of exact-name rows can be
+// result for name (bankSearchStableJS: applied and unchanged for a stability
+// window, since no completion signal is known), so a count of exact-name rows can be
 // trusted: re-reading unchanged stale rows would not help, so a list that
 // never settles fails safely.
 func awaitSearchSettled(ctx context.Context, poll func(context.Context, string, time.Duration) (bool, error), name string) error {
-	ok, err := poll(ctx, bankSearchAppliedJS(strings.TrimSpace(name)), bankSearchSettledWait)
+	ok, err := poll(ctx, bankSearchStableJS(strings.TrimSpace(name)), bankSearchSettledWait)
 	if err != nil {
 		return fmt.Errorf("check searched Banks list for %q: %w", name, err)
 	}
@@ -1317,8 +1318,9 @@ func awaitSearchSettled(ctx context.Context, poll func(context.Context, string, 
 	return nil
 }
 
-// bankSearchSettledWait bounds awaitSearchSettled.
-const bankSearchSettledWait = 10 * time.Second
+// bankSearchSettledWait bounds awaitSearchSettled: the list must be applied
+// and then stay unchanged for the stability window (1.2s).
+const bankSearchSettledWait = 15 * time.Second
 
 // ensureUniqueBank is ensureUniqueBankViaRun with the bankNameCount test hook
 // (which replaces the settled check as well). In production it first requires
@@ -1469,9 +1471,9 @@ func (c ChromedpImporter) recoverStuckImport(sessionCtx context.Context, run chr
 }
 
 // pollBankItemCountAttemptTimeout bounds one pollBankItemCount attempt: the
-// fresh navigation and search (typically a few seconds, up to about 40s when
+// fresh navigation and search (typically a few seconds, up to 70s when
 // the search box is slow), the 30s count poll, and opening the bank.
-const pollBankItemCountAttemptTimeout = 120 * time.Second
+const pollBankItemCountAttemptTimeout = 200 * time.Second
 
 // recoverStuckImportTimeout bounds the whole recovery check; see
 // recoverReadAttempts for how it is spent.
@@ -2286,10 +2288,11 @@ const (
 	// bankSearchNoBoxTimeout bounds the wait, after the search box fails to
 	// appear, for positive evidence that the unfiltered list is one page.
 	bankSearchNoBoxTimeout = 30 * time.Second
-	// bankSearchWorstCase is the longest one bankSearchTasks run can take:
-	// locating the box, typing, and the filtered results (20s), or locating
-	// the box and waiting for single-page evidence (10s + 30s).
-	bankSearchWorstCase = bankSearchLocateTimeout + bankSearchSettleTimeout + bankSearchAppliedTimeout
+	// bankSearchWorstCase is the longest one searched list visit can take: the
+	// box located only at the very end of the fallback wait (10s + 30s), then
+	// typing (10s) and the filtered results (20s), then the stable-list check
+	// of the uniqueness checks (15s) = 85s.
+	bankSearchWorstCase = bankSearchLocateTimeout + bankSearchNoBoxTimeout + bankSearchSettleTimeout + bankSearchAppliedTimeout + bankSearchSettledWait
 	// bankSearchAppliedTimeout bounds the wait for the list to re-render as
 	// the filtered results. Live, results appear within a few seconds; the
 	// bound is generous because the list's render time varies (see
@@ -2360,13 +2363,44 @@ func bankSearchAppliedJS(term string) string {
 		const i = document.querySelector('` + bankSearchSelector + `');
 		if (!i || i.value !== ` + jsString(term) + `) { return false; }
 		if (` + bankNoResultsJS + `) { return true; }
+		const names = ` + bankBodyNameButtonsExpr + `;
+		const q = ` + jsString(term) + `.toLowerCase();
+		return names.length > 0 && names.length < ` + bankListPageSizeStr + ` && names.every(b => b.innerText.toLowerCase().includes(q));
+	})()`
+}
+
+// bankBodyNameButtonsExpr is a JS expression for the name buttons of the
+// list's body rows (scoped like bankRowButtonFinderJS).
+const bankBodyNameButtonsExpr = `(() => {
 		const headerOf = ` + bankHeaderRowFnJS + `;
-		const names = Array.from(document.querySelectorAll('tr'))
+		return Array.from(document.querySelectorAll('tr'))
 			.filter(tr => !tr.closest('thead') && tr !== headerOf(tr.closest('table')))
 			.map(tr => tr.querySelector('button'))
 			.filter(Boolean);
-		const q = ` + jsString(term) + `.toLowerCase();
-		return names.length > 0 && names.length < ` + bankListPageSizeStr + ` && names.every(b => b.innerText.toLowerCase().includes(q));
+	})()`
+
+// bankSearchStableMS is how long the searched list must stay unchanged
+// (same row names, input still equal to the term) before it counts as settled.
+const bankSearchStableMS = "1200"
+
+// bankSearchStableJS is a stateful poll predicate: it is true only once
+// bankSearchAppliedJS has held with the exact same set of row names (or the
+// same no-results state) for bankSearchStableMS, i.e. on two reads about 1.2s
+// apart. No Canvas completion signal for the filtered list is known, so this
+// stability window is the mitigation against a list that renders in stages
+// (a partial page passing before a duplicate row appears). The state lives on
+// window, so it resets on every navigation, and on any change of rows or term.
+func bankSearchStableJS(term string) string {
+	return `(() => {
+		if (!(` + bankSearchAppliedJS(term) + `)) { window.__pdf2qtiSearchStable = null; return false; }
+		const sig = (` + bankNoResultsJS + `) ? '\u0000no-results' : ` + bankBodyNameButtonsExpr + `.map(b => b.innerText.trim()).join('\n');
+		const now = Date.now();
+		const s = window.__pdf2qtiSearchStable;
+		if (!s || s.sig !== sig || s.term !== ` + jsString(term) + `) {
+			window.__pdf2qtiSearchStable = {sig: sig, term: ` + jsString(term) + `, since: now};
+			return false;
+		}
+		return now - s.since >= ` + bankSearchStableMS + `;
 	})()`
 }
 
