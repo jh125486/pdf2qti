@@ -599,6 +599,7 @@ func TestChromedpImporterEnsureUniqueBank_Chrome_StalePage(t *testing.T) {
 	}{
 		{name: "full page of matches hides the duplicate: refused", banks: full, opts: bankFixtureOpts{renderDelay: 1500}, wantErr: "could not confirm the searched Banks list"},
 		{name: "settled short result list shows the duplicate", banks: short, opts: bankFixtureOpts{renderDelay: 1500}, wantErr: `ambiguous: 2 banks named "ZZ Dup"`},
+		{name: "staged render: first match alone, duplicate 2s later", banks: short, opts: bankFixtureOpts{renderDelay: 300, stagedMS: 2000}, wantErr: `ambiguous: 2 banks named "ZZ Dup"`},
 		{name: "staged render: first match alone, duplicate 1s later", banks: short, opts: bankFixtureOpts{renderDelay: 300, stagedMS: 1000}, wantErr: `ambiguous: 2 banks named "ZZ Dup"`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -674,5 +675,171 @@ func TestChromedpImporterImport_RenameUnverifiedDoesNotClaimOldTitle(t *testing.
 		if strings.Contains(err.Error(), bad) {
 			t.Errorf("Import() error = %q, must not contain %q", err, bad)
 		}
+	}
+}
+
+func TestCollapseSpace_Table(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct{ name, in, want string }{
+		{name: "plain", in: "Chapter 1", want: "Chapter 1"},
+		{name: "non-breaking space", in: "Chapter\u00a01", want: "Chapter 1"},
+		{name: "run of mixed spaces", in: " Chapter \u00a0\t 1 ", want: "Chapter 1"},
+		{name: "next line char", in: "Chapter\u00851", want: "Chapter 1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := collapseSpace(tt.in); got != tt.want {
+				t.Fatalf("collapseSpace(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestBankTitleMatchesJS_Chrome: the page-side title fold matches the Go-side
+// one, so a package title containing non-breaking spaces matches its heading.
+func TestBankTitleMatchesJS_Chrome(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	for _, tt := range []struct {
+		name, heading, title string
+		want                 bool
+	}{
+		{name: "nbsp in heading", heading: "Chapter&nbsp;1", title: collapseSpace("Chapter\u00a01"), want: true},
+		{name: "nbsp run in heading", heading: "  Chapter&nbsp;&nbsp; 1 ", title: collapseSpace("Chapter  1"), want: true},
+		{name: "plain", heading: "Chapter 1", title: "Chapter 1", want: true},
+		{name: "different title", heading: "Chapter&nbsp;2", title: "Chapter 1", want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newTab(t, browserCtx)
+			var got, read bool
+			url := fixtureURL(srv, "/courses/7/banks/42", "<!doctype html><body><h1>"+tt.heading+"</h1></body>")
+			if err := chromedp.Do(ctx, chromedp.Navigate(url), chromedp.WaitReady(chromedp.CSS("body")), evaluateInto(bankTitleMatchesJS(tt.title), &got)); err != nil {
+				t.Fatalf("evaluate: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("bankTitleMatchesJS(%q) = %v, want %v", tt.title, got, tt.want)
+			}
+			var title string
+			if err := chromedp.Do(ctx, evaluateInto(bankTitleJS, &title)); err != nil {
+				t.Fatalf("read title: %v", err)
+			}
+			read = title == collapseSpace(title)
+			if !read {
+				t.Fatalf("bankTitleJS = %q, want it already folded", title)
+			}
+		})
+	}
+}
+
+// TestChromedpImporterImport_UnsettledSearchDoesNotCreate: a missing exact
+// match is only permission to create when the searched list has settled.
+func TestChromedpImporterImport_UnsettledSearchDoesNotCreate(t *testing.T) {
+	t.Parallel()
+	wantCreateDialogJS := clickTextJS(buttonOrLinkTags, "Create Bank", false)
+	for _, tt := range []struct {
+		name       string
+		settled    bool
+		wantErr    string
+		wantCreate bool
+	}{
+		{name: "list never settles: refused, nothing created", settled: false, wantErr: "could not confirm the searched Banks list"},
+		{name: "settled list without the bank: created", settled: true, wantCreate: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			created := false
+			existsCalls := 0
+			importer := ChromedpImporter{
+				run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { return nil },
+				bankNameCount: oneBankNamed,
+				evalBool: func(_ context.Context, js string) (bool, error) {
+					switch js {
+					case bankExistsJS(jsString("Bank")):
+						// Absent on the initial check, visible after creation.
+						existsCalls++
+						return existsCalls > 1, nil
+					case bankSearchStableJS("Bank"):
+						return tt.settled, nil
+					case wantCreateDialogJS:
+						created = true
+					}
+					return true, nil
+				},
+				location:      func(context.Context) (string, error) { return "https://canvas.example.edu/courses/7/banks/42", nil },
+				bankItemCount: func(context.Context) (int, error) { return 0, nil },
+			}
+			_, err := importer.Import(t.Context(), &Request{
+				BaseURL: "https://canvas.example.edu", BrowserURL: "http://127.0.0.1:9222", CourseID: "7",
+				BankName: "Bank", Package: "quiz.zip", OnExisting: ExistingAppend,
+			})
+			if tt.wantErr == "" && err != nil {
+				t.Fatalf("Import() error = %v", err)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("Import() error = %v, want %q", err, tt.wantErr)
+			}
+			if created != tt.wantCreate {
+				t.Fatalf("create-bank dialog opened = %v, want %v", created, tt.wantCreate)
+			}
+		})
+	}
+}
+
+// TestEnsureUniqueBank_Chrome_NoSearchBox: on the supported no-search-box
+// fallback (a short unfiltered list) the settled check accepts the confirmed
+// single page instead of timing out, so duplicates are still detected.
+func TestEnsureUniqueBank_Chrome_NoSearchBox(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	banks := []fixtureBank{{"Dup", "1"}, {"Dup", "2"}, {"Solo", "3"}}
+	for _, tt := range []struct {
+		name, bank, wantErr string
+	}{
+		{name: "duplicate found on the single page", bank: "Dup", wantErr: `ambiguous: 2 banks named "Dup"`},
+		{name: "unique bank accepted", bank: "Solo"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newTab(t, browserCtx)
+			banksURL := fixtureURL(srv, "/courses/7/banks", bankFixturePage(banks, bankFixtureOpts{noSearchBox: true}))
+			if err := chromedp.Do(ctx, chromedp.Navigate(banksURL), chromedp.WaitReady(chromedp.CSS("body")), bankSearchTasks(tt.bank)); err != nil {
+				t.Fatalf("search: %v", err)
+			}
+			err := ChromedpImporter{}.ensureUniqueBank(ctx, chromedp.Do, tt.bank)
+			if tt.wantErr == "" && err != nil {
+				t.Fatalf("ensureUniqueBank() error = %v", err)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("ensureUniqueBank() error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestBankSearchAppliedJS_Chrome_EmptyStateNeedsZeroRows: a bank whose title
+// contains "No Results Found" must not pass for the empty state on a full page.
+func TestBankSearchAppliedJS_Chrome_EmptyStateNeedsZeroRows(t *testing.T) {
+	t.Parallel()
+	browserCtx := startBankChrome(t)
+	srv := fixtureServer(t)
+	full := make([]fixtureBank, 0, 51)
+	for i := range 49 {
+		full = append(full, fixtureBank{fmt.Sprintf("Zed %02d", i), "1"})
+	}
+	full = append(full, fixtureBank{"Zed No Results Found", "1"}, fixtureBank{"Zed Later", "1"})
+	ctx := newTab(t, browserCtx)
+	url := fixtureURL(srv, "/courses/7/banks", bankFixturePage(full, bankFixtureOpts{renderDelay: 100}))
+	if err := chromedp.Do(ctx, chromedp.Navigate(url), chromedp.WaitReady(chromedp.CSS("body")), bankSearchTasks("Zed")); err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	var applied bool
+	if err := chromedp.Do(ctx, evaluateInto(bankSearchAppliedJS("Zed"), &applied)); err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	if applied {
+		t.Fatal("bankSearchAppliedJS() = true on a full page holding a bank titled \"No Results Found\", want false")
 	}
 }

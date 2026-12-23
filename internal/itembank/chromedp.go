@@ -338,6 +338,16 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 			return Result{}, fmt.Errorf("find Item Bank: %w", err)
 		}
 	}
+	if !found && c.findBank == nil {
+		// A missing exact match is only permission to create if the searched
+		// list is settled: with 50+ matches the exact-name bank can sit on a
+		// page that is never shown, and creating then would duplicate it.
+		if err := awaitSearchSettled(browser, func(ctx context.Context, js string, d time.Duration) (bool, error) {
+			return c.evaluatePollBool(ctx, run, js, d)
+		}, req.BankName); err != nil {
+			return Result{}, fmt.Errorf("find Item Bank: %w", err)
+		}
+	}
 	if !found {
 		// Live-confirmed (headless E2E against a real course): the Banks
 		// page's React content, including the top-level "Create Bank"
@@ -1298,15 +1308,15 @@ func openUniqueBank(ctx context.Context, run chromedpRun, poll func(context.Cont
 	return verifyOpenedBankID(ctx, run, wantID)
 }
 
-// errListNotConfirmed means the searched list could not be shown to be current
-// and complete, so name uniqueness cannot be decided from it.
-var errListNotConfirmed = errors.New("could not confirm the searched Banks list is current and complete (a full page of matches may hide further banks)")
+// errListNotConfirmed means the searched list did not settle (a full page of
+// matches, or rows that kept changing), so a name lookup cannot be trusted.
+var errListNotConfirmed = errors.New("could not confirm the searched Banks list has settled (a full page of matches may hide further banks)")
 
-// awaitSearchSettled waits for the searched list to be the final, complete
-// result for name (bankSearchStableJS: applied and unchanged for a stability
-// window, since no completion signal is known), so a count of exact-name rows can be
-// trusted: re-reading unchanged stale rows would not help, so a list that
-// never settles fails safely.
+// awaitSearchSettled waits for the searched list for name to look settled
+// (bankSearchStableJS: applied and unchanged for a stability window). No
+// Canvas completion signal is known, so this is best-effort, not proof: a
+// duplicate that renders later than the window can still be missed. A list that
+// never settles fails safely (re-reading unchanged stale rows would not help).
 func awaitSearchSettled(ctx context.Context, poll func(context.Context, string, time.Duration) (bool, error), name string) error {
 	ok, err := poll(ctx, bankSearchStableJS(strings.TrimSpace(name)), bankSearchSettledWait)
 	if err != nil {
@@ -1319,12 +1329,12 @@ func awaitSearchSettled(ctx context.Context, poll func(context.Context, string, 
 }
 
 // bankSearchSettledWait bounds awaitSearchSettled: the list must be applied
-// and then stay unchanged for the stability window (1.2s).
-const bankSearchSettledWait = 15 * time.Second
+// and then stay unchanged for the stability window (3s).
+const bankSearchSettledWait = 20 * time.Second
 
 // ensureUniqueBank is ensureUniqueBankViaRun with the bankNameCount test hook
 // (which replaces the settled check as well). In production it first requires
-// the searched list to be settled and complete.
+// the searched list to look settled.
 func (c ChromedpImporter) ensureUniqueBank(ctx context.Context, run chromedpRun, name string) error { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
 	if c.bankNameCount == nil {
 		if err := awaitSearchSettled(ctx, func(ctx context.Context, js string, d time.Duration) (bool, error) {
@@ -1477,7 +1487,7 @@ const pollBankItemCountAttemptTimeout = 200 * time.Second
 
 // recoverStuckImportTimeout bounds the whole recovery check; see
 // recoverReadAttempts for how it is spent.
-const recoverStuckImportTimeout = 150 * time.Second
+const recoverStuckImportTimeout = 240 * time.Second
 
 const (
 	// recoverReadAttempts is sized to fit recoverStuckImport's context
@@ -1932,7 +1942,7 @@ func markQuestionCountInputJS() string {
 
 const (
 	quizTitleSelector = `input[name="name"], input[aria-label*="Assignment Name" i], input[placeholder*="Assignment Name" i]`
-	bankTitleJS       = `(() => { const h = document.querySelector('h1'); return h ? h.innerText.trim() : ''; })()`
+	bankTitleJS       = `(() => { const h = document.querySelector('h1'); return h ? ` + foldSpaceJS + `(h.innerText) : ''; })()`
 	// Live-confirmed: the engine-choice dialog's radio label reads "New
 	// Quizzes/Surveys", not a bare "New Quizzes" — the exact-equality match
 	// this used to use never matched it, so the radio was never selected,
@@ -2030,9 +2040,17 @@ func interpretEngineChoiceResult(outcome string) error {
 	return nil
 }
 
+// bankTitleMatchesJS is true once the page heading equals title after the same
+// whitespace folding collapseSpace applies in Go (runs of whitespace, including
+// non-breaking spaces, become one space; JS \s lacks U+0085, so it is added),
+// so a package title such as "Chapter\u00a01" matches its rendered heading.
+// title must already be folded with collapseSpace.
 func bankTitleMatchesJS(title string) string {
-	return `(() => { const h = document.querySelector('h1'); return Boolean(h && h.innerText.trim() === ` + jsString(title) + `); })()`
+	return `(() => { const h = document.querySelector('h1'); return Boolean(h && ` + foldSpaceJS + `(h.innerText) === ` + jsString(title) + `); })()`
 }
+
+// foldSpaceJS is a JS function expression equivalent to collapseSpace.
+const foldSpaceJS = `(s => s.replace(/[\s\u0085]+/g, ' ').trim())`
 
 // bankListQuestionCountJS builds a JS expression for the total question
 // count of the bank listed as primary - or, if not found, as fallback (same
@@ -2291,7 +2309,7 @@ const (
 	// bankSearchWorstCase is the longest one searched list visit can take: the
 	// box located only at the very end of the fallback wait (10s + 30s), then
 	// typing (10s) and the filtered results (20s), then the stable-list check
-	// of the uniqueness checks (15s) = 85s.
+	// of the uniqueness checks (20s) = 90s.
 	bankSearchWorstCase = bankSearchLocateTimeout + bankSearchNoBoxTimeout + bankSearchSettleTimeout + bankSearchAppliedTimeout + bankSearchSettledWait
 	// bankSearchAppliedTimeout bounds the wait for the list to re-render as
 	// the filtered results. Live, results appear within a few seconds; the
@@ -2349,21 +2367,27 @@ func bankSearchValueIsJS(term string) string {
 }
 
 // bankSearchAppliedJS is true once the list shows the filtered results for
-// term: the search input holds term AND either Canvas's "No Results Found"
-// empty state is shown (see bankNoResultsJS), or at least one and fewer than a
-// full page (50) of body rows exist and every row's name button contains term
-// (case-insensitively). Right after typing, the list can still show the old,
+// term: the search input holds term AND either the "No Results Found" empty
+// state is shown with zero bank rows (see bankNoResultsJS), or at least one and
+// fewer than a full page (50) of body rows exist and every row's name button
+// contains term (case-insensitively). With no marked search box at all, only
+// bankSingleListPageJS evidence counts. Right after typing, the list can still show the old,
 // unfiltered page, which this rejects; a full page of matches is rejected too,
-// since matches may continue on later pages and uniqueness cannot be decided
+// since matches may continue on later pages and uniqueness cannot be judged
 // from it (a stale first page whose rows all happen to contain the term looks
 // just like that). Body rows
 // are scoped like bankRowButtonFinderJS (outside thead, not the header row).
 func bankSearchAppliedJS(term string) string {
 	return `(() => {
 		const i = document.querySelector('` + bankSearchSelector + `');
-		if (!i || i.value !== ` + jsString(term) + `) { return false; }
-		if (` + bankNoResultsJS + `) { return true; }
+		// No marked search box (the supported fallback for a list with no box):
+		// the only acceptable evidence is a confirmed single page.
+		if (!i) { return ` + bankSingleListPageJS + `; }
+		if (i.value !== ` + jsString(term) + `) { return false; }
 		const names = ` + bankBodyNameButtonsExpr + `;
+		// The empty state counts only with zero bank rows, so a bank whose
+		// title contains "No Results Found" cannot pass for it.
+		if (names.length === 0 && ` + bankNoResultsJS + `) { return true; }
 		const q = ` + jsString(term) + `.toLowerCase();
 		return names.length > 0 && names.length < ` + bankListPageSizeStr + ` && names.every(b => b.innerText.toLowerCase().includes(q));
 	})()`
@@ -2381,11 +2405,11 @@ const bankBodyNameButtonsExpr = `(() => {
 
 // bankSearchStableMS is how long the searched list must stay unchanged
 // (same row names, input still equal to the term) before it counts as settled.
-const bankSearchStableMS = "1200"
+const bankSearchStableMS = "3000"
 
 // bankSearchStableJS is a stateful poll predicate: it is true only once
 // bankSearchAppliedJS has held with the exact same set of row names (or the
-// same no-results state) for bankSearchStableMS, i.e. on two reads about 1.2s
+// same no-results state) for bankSearchStableMS, i.e. on reads about 3s
 // apart. No Canvas completion signal for the filtered list is known, so this
 // stability window is the mitigation against a list that renders in stages
 // (a partial page passing before a duplicate row appears). The state lives on
@@ -2393,7 +2417,7 @@ const bankSearchStableMS = "1200"
 func bankSearchStableJS(term string) string {
 	return `(() => {
 		if (!(` + bankSearchAppliedJS(term) + `)) { window.__pdf2qtiSearchStable = null; return false; }
-		const sig = (` + bankNoResultsJS + `) ? '\u0000no-results' : ` + bankBodyNameButtonsExpr + `.map(b => b.innerText.trim()).join('\n');
+		const sig = (` + bankBodyNameButtonsExpr + `.length === 0) ? '\u0000no-results' : ` + bankBodyNameButtonsExpr + `.map(b => b.innerText.trim()).join('\n');
 		const now = Date.now();
 		const s = window.__pdf2qtiSearchStable;
 		if (!s || s.sig !== sig || s.term !== ` + jsString(term) + `) {
