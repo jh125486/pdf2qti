@@ -20,6 +20,7 @@ func findChromeBinary() string {
 	for _, p := range []string{
 		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+		"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 	} {
 		if _, err := os.Stat(p); err == nil {
 			return p
