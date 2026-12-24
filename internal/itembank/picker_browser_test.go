@@ -34,7 +34,7 @@ function render(){
   var list=document.getElementById('list'); list.innerHTML='';
   banks.filter(function(b){return b.toLowerCase().indexOf(filter.toLowerCase())>=0}).slice(0,shown).forEach(function(b){
     var d=document.createElement('div'); var x=document.createElement('button'); x.textContent=b;
-    x.onclick=function(){window.clicked=b}; d.appendChild(x); list.appendChild(d);});
+    x.onclick=function(){window.clicked=b;(window.log=window.log||[]).push(b)}; d.appendChild(x); list.appendChild(d);});
 }
 render();
 if(!` + fmt.Sprint(withBox || loadMore) + `){document.getElementById('list').onscroll=function(){
@@ -69,6 +69,9 @@ func TestSelectPickerBank_Chrome(t *testing.T) {
 		{name: "search box: ambiguous duplicates", banks: pickerBanks("Dup", "Dup"), withBox: true, search: "Dup", wantErr: "ambiguous: 2 banks"},
 		{name: "no box: scroll loads later rows", banks: pickerBanks("ZZ Target"), search: "ZZ Target", wantClicked: "ZZ Target"},
 		{name: "no box: load more button", banks: pickerBanks("ZZ Target"), loadMore: true, search: "ZZ Target", wantClicked: "ZZ Target"},
+		{name: "box: bank named Load more is selected by name", banks: pickerBanks("Load more"), withBox: true, search: "Load more", wantClicked: "Load more"},
+		{name: "no box: bank named Load more is selected, not paginated", banks: pickerBanks("Load more"), search: "Load more", wantClicked: "Load more"},
+		{name: "load-more button: a bank named Load more is not pressed as pagination", banks: append([]string{"Load more"}, pickerBanks("ZZ Target")...), loadMore: true, search: "ZZ Target", wantClicked: "ZZ Target"},
 		{name: "no box: not found after all rows loaded", banks: pickerBanks(), search: "ZZ Target", wantErr: "not found in picker"},
 		{name: "no box: ambiguous across pages", banks: pickerBanks("Dup", "Dup"), search: "Dup", wantErr: "ambiguous: 2 banks"},
 	} {
@@ -95,6 +98,13 @@ func TestSelectPickerBank_Chrome(t *testing.T) {
 			}
 			if clicked != tt.wantClicked {
 				t.Fatalf("clicked = %q, want %q", clicked, tt.wantClicked)
+			}
+			var log string
+			if err := chromedp.Do(ctx, evaluateInto(`(window.log || []).join('|')`, &log)); err != nil {
+				t.Fatal(err)
+			}
+			if log != tt.wantClicked {
+				t.Fatalf("bank entries clicked = %q, want only %q (a bank was pressed as pagination)", log, tt.wantClicked)
 			}
 		})
 	}

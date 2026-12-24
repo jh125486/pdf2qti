@@ -103,6 +103,9 @@ func markPickerSearchInputJS() string {
 // input must also equal term. Without one, every evaluation scrolls the
 // dialog's scrollable containers to the bottom and presses a "load more"
 // control, so lazily loaded rows keep arriving until the list stops changing.
+// The "load more" control is only the last candidate and never an entry named
+// term; a different bank named like a load-more control that happens to be the
+// last row would still be pressed (the real DOM is unverified).
 func pickerStableJS(term string) string {
 	return `(() => {
 		const i = document.querySelector('` + bankSearchSelector + `');
@@ -110,8 +113,14 @@ func pickerStableJS(term string) string {
 			if (` + foldSpaceJS + `(i.value) !== ` + foldSpaceJS + `(` + jsString(term) + `)) { window.__pdf2qtiPickerStable = null; return false; }
 		} else {
 			document.querySelectorAll('[role="dialog"] *').forEach(e => { if (e.scrollHeight > e.clientHeight + 1) { e.scrollTop = e.scrollHeight; } });
-			const more = ` + pickerCandidatesExpr + `.find(e => ` + pickerLoadMoreRe + `.test(` + foldSpaceJS + `(e.innerText)) && !e.disabled);
-			if (more) { more.click(); }
+			// A bank entry is also a candidate, so a bank literally named
+			// "Load more" must not be pressed as pagination: the control
+			// must be the LAST candidate (it sits after the rows) and must
+			// not carry the name being searched for.
+			const all = ` + pickerCandidatesExpr + `;
+			const more = all[all.length - 1];
+			if (more && ` + pickerLoadMoreRe + `.test(` + foldSpaceJS + `(more.innerText)) && !more.disabled
+				&& ` + foldSpaceJS + `(more.innerText).toLowerCase() !== ` + foldSpaceJS + `(` + jsString(term) + `).toLowerCase()) { more.click(); }
 		}
 		const sig = ` + pickerCandidatesExpr + `.map(e => ` + foldSpaceJS + `(e.innerText)).join('\n');
 		const now = Date.now();
