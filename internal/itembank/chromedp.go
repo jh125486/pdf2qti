@@ -137,7 +137,7 @@ func isTimeoutLike(err error) bool {
 // headroom proportional to size so a large import doesn't hit the outer
 // deadline before Canvas's own UI/autosave catches up.
 //
-// The 300s base accounts for the worst-case sum of every poll this file runs
+// The 420s base accounts for the worst-case sum of every poll this file runs
 // against the workCancel-bound browser context (not sessionCtx-bound retries
 // like pollBankItemCount, which have their own independent budget — see its
 // doc comment): the "Create Bank" button poll (up to 15s) + the post-create
@@ -152,12 +152,17 @@ func isTimeoutLike(err error) bool {
 // roughly 210s of pure poll time, plus ensureSession's own up-to-~23s
 // cold-login cost (2 settle Sleeps + a 20s loginSucceededJS poll, all
 // against this same budget) and ~3s of the file's various other settle
-// Sleep()s between steps — call it ~235-255s. 300s leaves real headroom
-// (~45-65s) above that worst case. The Banks-list searches add up to four
-// more worst-case runs of bankSearchWorstCase each (the normal create-and-
-// rename path: initial check, post-create check, rename old title, the return
-// visit after the id check, and the post-rename reopen, plus one extra visit
-// per tied row), so the budget is base + importSearchVisits*bankSearchWorstCase.
+// Sleep()s between steps — call it ~235-255s. The id-based rename adds more
+// non-search polls: the detail-route poll after the open-bank click (15s), the
+// bank-row-listed poll in selectRenameTarget (15s), a row click (15s) and
+// detail-route poll (15s) per tied row (two tied rows: 60s), and the id check
+// on reopen (15s) - about 105s more, so ~340-360s in all. 420s leaves real
+// headroom (~60-80s) above that worst case. The Banks-list searches add
+// importSearchVisits more worst-case runs of bankSearchWorstCase each (the
+// normal create-and-rename path: initial check, post-create check, rename old
+// title, the return visit after the id check, and the post-rename reopen, plus
+// one extra visit per tied row), so the budget is
+// base + importSearchVisits*bankSearchWorstCase.
 // importSearchVisits is how many searched Banks-list visits Import() budgets
 // for: initial check, post-create check, the rename's old-title visit, one tied
 // row opened by id (bankIndexByID visits one more list per extra tied row) and
@@ -165,7 +170,7 @@ func isTimeoutLike(err error) bool {
 const importSearchVisits = 6
 
 func importTimeout(expectedItemCount int) time.Duration {
-	const base = 300*time.Second + importSearchVisits*bankSearchWorstCase
+	const base = 420*time.Second + importSearchVisits*bankSearchWorstCase
 	if expectedItemCount <= 20 {
 		return base
 	}

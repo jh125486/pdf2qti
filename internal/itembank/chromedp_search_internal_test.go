@@ -1073,20 +1073,26 @@ func TestChromedpImporterImport_RenameStageMessages(t *testing.T) {
 }
 
 // TestBankSearchTasks_Chrome_MarkerDroppedByRemount: a remount drops the
-// search input's marker right after it is set (once, or twice in a row). The
-// click and typing run under a short deadline, time out on the missing
-// selector, and the retry re-marks the input, so the search still completes
-// instead of hanging for the whole context.
+// search input's marker every time it is set. The first set is the initial
+// locate poll, so n drops means n-1 typing attempts lose the marker: the click
+// and typing run under a short deadline, time out on the missing selector, and
+// the retry re-marks the input, so the search completes after one or two
+// retries. With one drop more than the attempts allow
+// (bankSearchTypeAttempts = 3), the search fails instead of hanging for the
+// whole context.
 func TestBankSearchTasks_Chrome_MarkerDroppedByRemount(t *testing.T) {
 	t.Parallel()
 	browserCtx := startBankChrome(t)
 	srv := fixtureServer(t)
 	for _, tt := range []struct {
-		name  string
-		drops int
+		name    string
+		drops   int
+		wantErr bool
 	}{
-		{name: "marker dropped once: one retry", drops: 1},
-		{name: "marker dropped twice: two retries", drops: 2},
+		{name: "locate poll only: no retry", drops: 1},
+		{name: "one typing attempt loses the marker: one retry", drops: 2},
+		{name: "two typing attempts lose the marker: two retries", drops: 3},
+		{name: "every typing attempt loses the marker: fails", drops: 4, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -1101,7 +1107,14 @@ const obs = new MutationObserver(() => {
 obs.observe(input, {attributes: true});
 </script></body>`, 1)
 			url := fixtureURL(srv, "/courses/7/banks", page)
-			if err := chromedp.Do(ctx, chromedp.Navigate(url), chromedp.WaitReady(chromedp.CSS("body")), bankSearchTasks("Zed")); err != nil {
+			err := chromedp.Do(ctx, chromedp.Navigate(url), chromedp.WaitReady(chromedp.CSS("body")), bankSearchTasks("Zed"))
+			if tt.wantErr {
+				if err == nil || ctx.Err() != nil {
+					t.Fatalf("bankSearchTasks() error = %v (ctx %v), want a bounded failure after %d attempts", err, ctx.Err(), bankSearchTypeAttempts)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("bankSearchTasks() error = %v, want the search to complete after re-marking", err)
 			}
 			var value string

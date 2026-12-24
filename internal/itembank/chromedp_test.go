@@ -167,9 +167,9 @@ func TestChromedpImporterImport_Table(t *testing.T) { //nolint:gocyclo // table 
 	}
 }
 
-// importTimeoutBase is the 300s poll budget plus importSearchVisits worst-case
+// importTimeoutBase is the 420s poll budget plus importSearchVisits worst-case
 // Banks-list searches.
-const importTimeoutBase = 300*time.Second + importSearchVisits*bankSearchWorstCase
+const importTimeoutBase = 420*time.Second + importSearchVisits*bankSearchWorstCase
 
 func TestImportTimeout_Table(t *testing.T) {
 	t.Parallel()
