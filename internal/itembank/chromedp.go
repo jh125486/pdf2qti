@@ -842,7 +842,10 @@ func (c ChromedpImporter) CreateRandomQuiz(ctx context.Context, req *QuizRequest
 	// worst case. 300s leaves real headroom (~70s) above that; the previous
 	// 240s left only ~13s once ensureSession and the corrected
 	// confirmQuizPersisted math are actually counted.
-	browser, workCancel := context.WithTimeout(browser, 300*time.Second)
+	//
+	// The picker search (selectPickerBank) adds up to ~15s of steady-state
+	// time (box locate, typing, 3s stability window), so the budget is 360s.
+	browser, workCancel := context.WithTimeout(browser, 360*time.Second)
 	defer workCancel()
 	run := c.run
 	if run == nil {
@@ -945,20 +948,10 @@ func (c ChromedpImporter) CreateRandomQuiz(ctx context.Context, req *QuizRequest
 			if err := runResilient(ctx, run, chromedp.WaitVisible(chromedp.CSS(`[role="dialog"]`))); err != nil {
 				return err
 			}
-			// Live-confirmed: the dialog shell can render before its bank
-			// list has finished loading — especially for a bank created
-			// moments earlier in this same run, which the picker's own list
-			// fetch may not have caught up to yet. A one-shot click here
-			// previously raced that load; poll for up to 15s instead (same
-			// class of render race as Import()'s "Create Bank" button).
-			ok, err := c.evaluatePollBool(ctx, run, clickTextJS(append(append([]string{}, buttonOrLinkTags...), `[role="button"]`), strings.TrimSpace(req.BankName), true), 15*time.Second)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf("item bank %q not found in picker", req.BankName)
-			}
-			return nil
+			// The picker lists banks through its own paginated/scrolling
+			// list, so the bank is found by searching (or scrolling), never by
+			// reading only what rendered first; see selectPickerBank.
+			return c.selectPickerBank(ctx, run, strings.TrimSpace(req.BankName))
 		}},
 		// Mirrors the Import-button pattern above: wait for the button to
 		// actually become enabled before clicking it, and click the exact same
@@ -2687,9 +2680,16 @@ func bankSearchTasks(name string) chromedp.Action[chromedp.Void] {
 // first and runs the interaction under a short deadline, retrying a bounded
 // number of times on a timeout.
 func typeBankSearchTerm(ctx context.Context, t *chromedp.Target, term string) error {
+	return typeSearchTerm(ctx, t, term, markBankSearchInputJS())
+}
+
+// typeSearchTerm is typeBankSearchTerm for any search box: markJS flags the
+// input (with bankSearchMarkerAttr) on each attempt, so the Banks page and the
+// quiz builder's picker dialog share the typing logic.
+func typeSearchTerm(ctx context.Context, t *chromedp.Target, term, markJS string) error {
 	var err error
 	for range bankSearchTypeAttempts {
-		if err = typeBankSearchTermOnce(ctx, t, term); err == nil {
+		if err = typeSearchTermOnce(ctx, t, term, markJS); err == nil {
 			return nil
 		}
 		if !isTimeoutLike(err) || ctx.Err() != nil {
@@ -2699,8 +2699,8 @@ func typeBankSearchTerm(ctx context.Context, t *chromedp.Target, term string) er
 	return err
 }
 
-func typeBankSearchTermOnce(ctx context.Context, t *chromedp.Target, term string) error {
-	if _, err := chromedp.Poll[chromedp.Void](markBankSearchInputJS(), chromedp.WithPollingTimeout(bankSearchRemarkTimeout))(ctx, t); err != nil {
+func typeSearchTermOnce(ctx context.Context, t *chromedp.Target, term, markJS string) error {
+	if _, err := chromedp.Poll[chromedp.Void](markJS, chromedp.WithPollingTimeout(bankSearchRemarkTimeout))(ctx, t); err != nil {
 		return err
 	}
 	current, err := chromedp.Evaluate[int](bankSearchValueLenJS())(ctx, t)

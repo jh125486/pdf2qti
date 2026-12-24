@@ -426,11 +426,24 @@ normal create-and-rename path: the initial check, the post-create check, and
 the two `renameBankUI` visits). `pollBankItemCount`'s per-attempt budget is
 200s and `recoverStuckImport`'s is 240s.
 
-Not covered: the quiz builder's "select Item Bank" picker dialog (the
-`CreateRandomQuiz` step that clicks the bank's entry with
-`clickTextJS(..., req.BankName)`) is a different UI from the Banks page; it
-matches by name inside the picker and may have the same pagination limit. It is
-left for a follow-up.
+### The quiz builder's "Add from item bank" picker
+
+`CreateRandomQuiz` selects the bank in the picker dialog with
+`selectPickerBank` (`internal/itembank/picker.go`), applying the same rules as
+the Banks page search. The picker's real DOM has never been inspected: nothing
+in the repo records it, so its markup is a documented assumption (a
+`[role="dialog"]` whose entries are buttons/links/`role=button|option` whose
+text is the bank name; a search box is any text input in the dialog labelled
+"search"). The guesses are the constants `pickerBankSelector` and
+`pickerLoadMoreRe` and `markPickerSearchInputJS`, easy to adjust once the real
+markup is seen. Behaviour: type the name into the picker's search box if there
+is one; otherwise scroll the dialog (and press a "Load more" control) on every
+poll. Then require the entry list to stay unchanged for the 3s stability window,
+fail on more than one exact (whitespace-folded) match (ambiguous), click only a
+single exact match, and fail when none matches. It never falls back to the
+first row. The fixture tests (`picker_browser_test.go`) cover a bank beyond
+the first 50 rows via search, via scrolling and via a load-more button, plus
+not found and ambiguous. Not verified against live Canvas.
 
 ## Prior "suggested fix direction" (historical, superseded)
 
