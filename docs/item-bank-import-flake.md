@@ -455,7 +455,7 @@ Behaviour (selectors are named constants in `picker.go`):
 3. The filter is complete only when, in one evaluation: the box holds the term;
    a finished 2xx `/api/banks` entry whose decoded `search` parameter equals the
    term exists (a failed or hung request never does); the dialog shows no
-   "Loading"; and there is a title button or "No Results Found". Polled for up
+   "Loading"; and every title button contains the term (or there is "No Results Found"). Polled for up
    to 30s, else `errListNotConfirmed`.
 4. In the same evaluation: one title button whose whitespace-folded text equals
    the name (case-sensitive) on a single-page result is clicked; several is
@@ -468,11 +468,13 @@ not; the typed term is whitespace-folded and compared folded). The "Loading..."
 check is belt and braces (a spinner over stale rows); no test needs it, because
 a pending search has no finished request entry.
 
-Residuals: a request answered but not yet rendered (a millisecond gap) with the
-old rows still shown and no "Loading" would be accepted; nothing observable
-exposes it. A response for a shorter term arriving after the final one only
-adds rows, so it cannot hide a duplicate. `responseStatus` needs a current
-Chrome.
+A response for a shorter term (or the empty search) finishing after ours can
+replace the rows with a superset list that lacks the target or is paginated, so
+every rendered title must contain the term (case-insensitively, as the server
+filters); otherwise the list is stale and polling continues (not confirmed at
+the timeout). Residual: a stale list whose rows all contain the term, with no
+"Loading...", is accepted; nothing observable exposes it. `responseStatus`
+needs a current Chrome.
 
 The worst case is about 83s (10s box, 3 typing attempts of 11s, 10s for the
 typed value, 30s filter), so `CreateRandomQuiz`'s 360s budget holds (~295s).

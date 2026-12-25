@@ -24,7 +24,7 @@ const pickerBoxHTML = `<input type="search" data-automation="sdk-search-bank-tex
 
 const pickerPageHTML = `<!doctype html><html><body><div role="dialog" aria-label="Browse item banks">` + pickerBoxHTML + `<button data-automation="sdk-create-new-bank-button">Create new bank</button><div id="list"></div><div id="nav"></div><button>Return to quiz</button></div>
 <script>
-var debounce = 500, perKey = %t, keepRows = %t, tm;
+var debounce = 500, perKey = %t, keepRows = %t, renderDelay = %s, tm;
 function esc(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
 function btn(auto, name, label) {
   return '<button data-automation="' + auto + '" data-name="' + esc(name) + '">' + label + '</button>';
@@ -55,7 +55,7 @@ function request(term) {
   }
   fetch('/api/banks?page=1&course_id=1&search=' + encodeURIComponent(term))
     .then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json(); })
-    .then(show)
+    .then(function (d) { setTimeout(function () { show(d); }, renderDelay[term] || 0); })
     .catch(function () { document.getElementById('list').innerHTML = '<p>No Results Found</p>'; });
 }
 function typed(v) { if (perKey) { request(v); return; } clearTimeout(tm); tm = setTimeout(function () { request(v); }, debounce); }
@@ -70,7 +70,10 @@ type pickerAPI struct {
 	status map[string]int
 	hang   map[string]bool
 	perKey bool
-	noBox  bool
+	// renderDelays postpones the page's rendering of a term's response (the
+	// request itself has finished, so its resource entry exists).
+	renderDelays map[string]time.Duration
+	noBox        bool
 	// keepRows leaves the old rows in place while a search is pending (an app
 	// with no spinner).
 	keepRows bool
@@ -118,6 +121,15 @@ func (a *pickerAPI) serveBanks(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"banks": page, "pages": (len(all) + 49) / 50})
 }
 
+func (a *pickerAPI) renderDelayJSON() string {
+	ms := map[string]int64{}
+	for term, d := range a.renderDelays {
+		ms[term] = d.Milliseconds()
+	}
+	b, _ := json.Marshal(ms)
+	return string(b)
+}
+
 // newPickerServer serves the fixture page and /api/banks on one origin.
 func newPickerServer(t *testing.T, a *pickerAPI) string {
 	t.Helper()
@@ -129,7 +141,7 @@ func newPickerServer(t *testing.T, a *pickerAPI) string {
 		if a.noBox {
 			page = strings.Replace(page, pickerBoxHTML, "", 1)
 		}
-		_, _ = fmt.Fprintf(w, page, a.perKey, a.keepRows)
+		_, _ = fmt.Fprintf(w, page, a.perKey, a.keepRows, a.renderDelayJSON())
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -147,6 +159,25 @@ func pickerFillers(n int, extra ...string) []string {
 		banks = append(banks, fmt.Sprintf("AA Filler %03d", i))
 	}
 	return append(banks, extra...)
+}
+
+// slowPrefixes adds a 5s render delay to every prefix of "ZZ Target" except "Z" and
+// the full term, so only "Z" competes with the final response (the prefix
+// requests finish at once, because a browser runs only 6 requests per host).
+func slowPrefixes(d map[string]time.Duration) map[string]time.Duration {
+	for _, p := range []string{"ZZ", "ZZ ", "ZZ T", "ZZ Ta", "ZZ Tar", "ZZ Targ", "ZZ Targe"} {
+		d[p] = 5 * time.Second
+	}
+	return d
+}
+
+// zBanks has 60 banks matching "Z" (two pages), none matching "ZZ Target".
+func zBanks() []string {
+	banks := make([]string, 0, 61)
+	for i := range 60 {
+		banks = append(banks, fmt.Sprintf("Z Filler %03d", i))
+	}
+	return banks
 }
 
 func TestSelectPickerBank_Chrome(t *testing.T) { //nolint:gocyclo // table covers browser state-machine cases
@@ -204,6 +235,30 @@ func TestSelectPickerBank_Chrome(t *testing.T) { //nolint:gocyclo // table cover
 			name:   "intermediate-term response arrives after the final one",
 			api:    pickerAPI{banks: long, perKey: true, delays: map[string]time.Duration{"ZZ Target": 300 * time.Millisecond, "ZZ Targe": 2500 * time.Millisecond}},
 			search: "ZZ Target", wantClicked: "ZZ Target",
+		},
+		{
+			// The final response has finished (its entry exists) but is rendered
+			// late; meanwhile the response for the shorter term "Z" (60 banks,
+			// two pages, no target on page 1) finishes after it and renders.
+			// That stale list must not be judged; the correct list follows.
+			name: "stale prefix list replaces the rows, then the correct list returns",
+			api: pickerAPI{
+				banks: append(zBanks(), "ZZ Target"), perKey: true,
+				delays:       map[string]time.Duration{"ZZ Target": 300 * time.Millisecond, "Z": 1500 * time.Millisecond},
+				renderDelays: slowPrefixes(map[string]time.Duration{"ZZ Target": 3 * time.Second}),
+			},
+			search: "ZZ Target", wantClicked: "ZZ Target",
+		},
+		{
+			// Same, but the correct list never gets rendered: the stale list is
+			// never accepted (not "not found", not "more than one page").
+			name: "stale prefix list stays",
+			api: pickerAPI{
+				banks: append(zBanks(), "ZZ Target"), perKey: true,
+				delays:       map[string]time.Duration{"ZZ Target": 300 * time.Millisecond, "Z": 1500 * time.Millisecond},
+				renderDelays: slowPrefixes(map[string]time.Duration{"ZZ Target": time.Minute}),
+			},
+			search: "ZZ Target", filterWait: 3 * time.Second, wantIs: errListNotConfirmed, wantErr: "did not finish",
 		},
 		{name: "search never completes", api: pickerAPI{banks: long, hang: map[string]bool{"ZZ Target": true}}, search: "ZZ Target", filterWait: 3 * time.Second, wantIs: errListNotConfirmed},
 		{name: "search fails with HTTP 500 (shown as an empty list)", api: pickerAPI{banks: long, status: map[string]int{"ZZ Target": 500}}, search: "ZZ Target", filterWait: 3 * time.Second, wantIs: errListNotConfirmed},

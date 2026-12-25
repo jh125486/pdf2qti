@@ -36,11 +36,15 @@ import (
 // found. More than one page of results is "not confirmed" and never clicked,
 // because a match could be on another page. The first row is never a fallback.
 //
+// A response for a shorter term (or the empty search) that finishes after ours
+// can replace the rows with a superset list, which may lack the target (it is
+// cut to 50 rows) or be paginated; every rendered title must therefore contain
+// the term, or the list is stale and polling continues.
+//
 // Known residual: nothing observable says the app has rendered a response
-// that already finished; if a stale list is still shown after the answering
-// response and without "Loading", it is accepted. A response for a shorter
-// term arriving after the final one only adds rows (a superset), so it can
-// not hide a duplicate.
+// that already finished; a stale list whose rows ALL contain the term (an
+// older response for the same term, or a list that happens to match) and no
+// "Loading..." is accepted.
 
 // Selectors of the observed markup.
 const (
@@ -75,8 +79,10 @@ const pickerOutcomeVar = "window.__pdf2qtiPickerOutcome"
 // term's request does not count; a failed request has no 2xx status); no
 // "Loading..." text outside the title buttons (belt and braces: an app that
 // shows a spinner over stale rows; no test needs it, because a pending search
-// has no finished request entry yet); and a title button or "No Results
-// Found".
+// has no finished request entry yet); and either title buttons that ALL
+// contain the term (case-insensitively, as the server filters), or "No
+// Results Found". pickerChooseJS re-evaluates this in its own evaluation, so
+// the decision never uses a list that failed it.
 const pickerStateFnJS = `const fold = ` + foldSpaceJS + `;
 	const state = term => {
 		const q = fold(term);
@@ -96,7 +102,14 @@ const pickerStateFnJS = `const fold = ` + foldSpaceJS + `;
 			try { u = new URL(e.name, location.href); } catch (x) { return false; }
 			return u.pathname.endsWith('` + pickerBanksPath + `') && fold(u.searchParams.get('search') || '') === q && e.responseStatus >= 200 && e.responseStatus < 300;
 		});
-		const ready = Boolean(input) && fold(input.value) === q && answered && !/loading\.\.\./i.test(text) && (titles.length > 0 || /no results found/i.test(text));
+		// The server filters by case-insensitive substring, so every title of
+		// the answer to this search contains the term; a title that does not
+		// is a stale list (a response for a shorter term, or the empty search,
+		// finished after ours and replaced the rows).
+		const lower = q.toLowerCase();
+		const matching = titles.every(b => fold(b.innerText).toLowerCase().includes(lower));
+		const listed = titles.length > 0 ? matching : /no results found/i.test(text);
+		const ready = Boolean(input) && fold(input.value) === q && answered && !/loading\.\.\./i.test(text) && listed;
 		return {titles: titles, pages: pages, ready: ready};
 	};`
 
