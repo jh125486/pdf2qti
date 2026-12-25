@@ -426,11 +426,61 @@ normal create-and-rename path: the initial check, the post-create check, and
 the two `renameBankUI` visits). `pollBankItemCount`'s per-attempt budget is
 200s and `recoverStuckImport`'s is 240s.
 
-Not covered: the quiz builder's "select Item Bank" picker dialog (the
-`CreateRandomQuiz` step that clicks the bank's entry with
-`clickTextJS(..., req.BankName)`) is a different UI from the Banks page; it
-matches by name inside the picker and may have the same pagination limit. It is
-left for a follow-up.
+### The quiz builder's "Add from item bank" picker
+
+`CreateRandomQuiz` selects the bank with `selectPickerBank`
+(`internal/itembank/picker.go`). Observed on the live New Quizzes builder
+(2026-12-24; same document as the page, no iframe; not re-checked since):
+
+- The "Browse item banks" dialog renders its shell first and the rows about
+  0.5s later. Its search box is `input[type=search]` (placeholder "Search
+  Banks"). Typing filters by substring, server side, after about a 0.5s
+  debounce: the old rows stay, then vanish and the dialog text shows
+  "Loading...", then (0.7-1.0s in total) the filtered rows plus pagination, or
+  "No Results Found".
+- Each bank is a title button whose h2 text is the exact bank name. Its row also
+  has duplicate, share, edit and delete buttons (never clicked); the dialog also
+  has "create new bank" and "Return to quiz" buttons.
+- 50 banks per page with numbered pagination (`nav[data-cid="Pagination"]`,
+  `aria-current="page"` on the current page). No infinite scroll, no load-more
+  control.
+- Each search is `GET /api/banks?page=1&course_id=...&search=<term>`, visible in
+  `performance.getEntriesByType('resource')` once it has finished.
+
+Behaviour (selectors are named constants in `picker.go`):
+
+1. Wait (10s) for the dialog's search box; its absence is `errPickerNoSearchBox`.
+   There is no fallback without a box.
+2. `performance.clearResourceTimings()`, then type the exact trimmed name.
+3. The filter is complete only when, in one evaluation: the box holds the term;
+   a finished 2xx `/api/banks` entry whose decoded `search` parameter equals the
+   term exists (a failed or hung request never does); the dialog shows no
+   "Loading"; and every title button contains the term (or there is "No Results Found"). Polled for up
+   to 30s, else `errListNotConfirmed`.
+4. In the same evaluation: one title button whose whitespace-folded text equals
+   the name (case-sensitive) on a single-page result is clicked; several is
+   ambiguous; none or "No Results Found" is "not found in picker"; more than
+   one page of results is "not confirmed" and never clicked (a match could be
+   on another page).
+
+Unverified: whether Canvas folds whitespace when filtering (the fixture does
+not; the typed term is whitespace-folded and compared folded). The "Loading..."
+check is belt and braces (a spinner over stale rows); no test needs it, because
+a pending search has no finished request entry.
+
+A response for a shorter term (or the empty search) finishing after ours can
+replace the rows with a superset list that lacks the target or is paginated, so
+every rendered title must contain the term (case-insensitively, as the server
+filters); otherwise the list is stale and polling continues (not confirmed at
+the timeout). Residual: a stale list whose rows all contain the term, with no
+"Loading...", is accepted; nothing observable exposes it. `responseStatus`
+needs a current Chrome.
+
+The worst case is about 83s (10s box, 3 typing attempts of 11s, 10s for the
+typed value, 30s filter), so `CreateRandomQuiz`'s 360s budget holds (~295s).
+`picker_browser_test.go` runs headless Chrome against a fixture that mimics the
+markup above, with a real local `/api/banks`, and asserts exactly which button
+was clicked in every case.
 
 ## Prior "suggested fix direction" (historical, superseded)
 
