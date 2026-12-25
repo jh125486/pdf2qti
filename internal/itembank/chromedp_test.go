@@ -1719,9 +1719,8 @@ func TestChromedpImporterCreateRandomQuiz_Table(t *testing.T) { //nolint:gocyclo
 		{name: "open quizzes", count: 2, failAt: 1, expectedCalls: 1, wantErr: "open Quizzes"},
 		{name: "set title", count: 2, failAt: 5, expectedCalls: 5, wantErr: "set quiz title"},
 		{name: "picker search fails", count: 2, failAt: 8, expectedCalls: 8, wantErr: "select Item Bank"},
-		{name: "picker list never settles", count: 2, evalBoolFailOn: "__pdf2qtipickerstable", expectedCalls: 8, wantErr: "could not confirm"},
-		{name: "picker bank ambiguous", count: 2, evalBoolFailOn: ".length) <= 1", expectedCalls: 9, wantErr: "ambiguous"},
-		{name: "picker bank not found", count: 2, evalBoolFailOn: "m[0].click()", expectedCalls: 8, wantErr: "not found in picker"},
+		{name: "picker list never settles", count: 2, evalBoolFailOn: "pickerReady", expectedCalls: 8, wantErr: "could not confirm"},
+		{name: "picker bank not found", count: 2, evalBoolFailOn: "pickerChoose", expectedCalls: 9, wantErr: "not found in picker"},
 		// "Build" is now clicked via evaluateBool (JS dispatch), not a plain
 		// run() call, so its miss is injected the same way as the other
 		// InstUI click sites below (evalBoolFailOn), not failAt.

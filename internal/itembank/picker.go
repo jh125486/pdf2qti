@@ -2,6 +2,7 @@ package itembank
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -11,144 +12,154 @@ import (
 
 // The quiz builder's "Add from item bank" picker dialog.
 //
-// UNVERIFIED DOM: nothing in this repo (fixtures, docs) records the picker's
-// real markup, and it was never inspected live. All that is known is that it
-// is a [role="dialog"] whose bank list renders after the dialog shell and
-// that a bank entry is a button/link whose text is the bank name (the earlier
-// clickTextJS matcher worked live on that assumption). Everything about the
-// picker that is a guess lives in the constants below so it is easy to adjust:
+// Observed on the live New Quizzes builder (2026-12-24; same document as the
+// page, no iframe; not re-verified since):
+//   - Opened by a button; it opens one dialog labelled "Browse item banks". The
+//     shell renders first, the bank rows about 0.5s later.
+//   - A search box (input type=search) filters by substring, server side, after
+//     about a 0.5s debounce. Old rows stay, then vanish and the dialog text
+//     shows "Loading...", then (0.7-1.0s in total) the filtered rows plus
+//     pagination, or the text "No Results Found".
+//   - Each bank is a title button whose h2 text is the exact bank name. Its
+//     row also holds duplicate, share, edit and delete buttons: only the title
+//     button is ever clicked.
+//   - 50 banks per page with NUMBERED pagination (no infinite scroll and no
+//     load-more control); the current page button has aria-current="page".
+//   - Every search is GET /api/banks?page=1&course_id=...&search=<term>, which
+//     appears in performance.getEntriesByType('resource') once it has finished.
 //
-//   - pickerBankSelector: which dialog elements can be a bank entry.
-//   - markPickerSearchInputJS: how its search/filter box is recognised (any
-//     text input inside a dialog labelled "search", else type=search).
-//   - pickerLoadMoreRe: wording of a "load more" control, used only when the
-//     dialog has no search box.
+// Strategy: type the exact name into the search box, then wait until the
+// filtered list is provably the answer to that search (see pickerStateFnJS).
+// In ONE evaluation decide and click: exactly one title button whose
+// whitespace-folded text equals the name (case-sensitive) on a single-page
+// result is clicked. Several is ambiguous; none (or "No Results Found") is not
+// found. More than one page of results is "not confirmed" and never clicked,
+// because a match could be on another page. The first row is never a fallback.
 //
-// Strategy (same rules as the Banks page search, see bankSearchTasks): type the
-// exact name into the picker's search box when it has one; otherwise scroll the
-// dialog (and press any "load more" control) until its list stops changing.
-// Then require the list to be stable for a window, and click the entry only
-// when exactly one entry's whitespace-folded text equals the name. Zero
-// matches or several matches is an error; the first row is never a fallback.
+// Known residual: nothing observable says the app has rendered a response
+// that already finished; if a stale list is still shown after the answering
+// response and without "Loading", it is accepted. A response for a shorter
+// term arriving after the final one only adds rows (a superset), so it can
+// not hide a duplicate.
 
-// pickerBankSelector selects the dialog elements that can be a bank entry.
-const pickerBankSelector = `button,a,[role="button"],[role="option"]`
-
-// pickerLoadMoreRe matches the text of a control that loads more picker rows.
-const pickerLoadMoreRe = `/^(load|show|view) more\b/i`
-
+// Selectors of the observed markup.
 const (
-	// pickerSearchLocateTimeout bounds the wait for the picker's search box
-	// before concluding it has none and falling back to scrolling.
-	pickerSearchLocateTimeout = 5 * time.Second
-	// pickerSettledWait bounds the wait for the list to look settled
-	// (bankSearchStableMS unchanged).
-	pickerSettledWait = bankSearchSettledWait
-	// pickerClickWait bounds the poll for the single matching entry once the
-	// list has settled; a miss after that is final.
-	pickerClickWait = 5 * time.Second
+	pickerDialogSelector     = `[role="dialog"][aria-label="Browse item banks"]`
+	pickerSearchSelector     = `input[type="search"][data-automation="sdk-search-bank-textinput"]`
+	pickerTitleSelector      = `button[data-automation="sdk-banks-list-bank-title-link"]`
+	pickerPaginationSelector = `[role="navigation"][data-cid="Pagination"]`
+	// pickerBanksPath is the end of the search request's URL path.
+	pickerBanksPath = "/api/banks"
 )
 
-// pickerCandidatesExpr is a JS expression evaluating to the picker's candidate
-// elements (deduplicated, across every open dialog).
-const pickerCandidatesExpr = `Array.from(new Set(Array.from(document.querySelectorAll('[role="dialog"]')).flatMap(d => Array.from(d.querySelectorAll(` + "`" + pickerBankSelector + "`" + `)))))`
+const (
+	// pickerBoxTimeout bounds the wait for the dialog's search box.
+	pickerBoxTimeout = 10 * time.Second
+	// pickerFilterTimeout bounds the wait for the filter to complete.
+	pickerFilterTimeout = 30 * time.Second
+)
 
-// pickerMatchesExpr is a JS expression evaluating to the entries whose folded
-// text equals name exactly (never substring), keeping only the innermost of
-// nested matches so one bank is never counted twice.
-func pickerMatchesExpr(name string) string {
-	return `(() => {
-		const m = ` + pickerCandidatesExpr + `.filter(el => ` + foldSpaceJS + `(el.innerText) === ` + foldSpaceJS + `(` + jsString(name) + `));
-		return m.filter(el => !m.some(o => o !== el && el.contains(o)));
-	})()`
+// errPickerNoSearchBox is returned when the picker dialog shows no search box.
+var errPickerNoSearchBox = errors.New("the Item Bank picker has no search box")
+
+// pickerNotConfirmedHint explains errListNotConfirmed to the user.
+const pickerNotConfirmedHint = "the search did not finish, failed, or the result spans several pages"
+
+// pickerOutcomeVar holds why pickerChooseJS did not click.
+const pickerOutcomeVar = "window.__pdf2qtiPickerOutcome"
+
+// pickerStateFnJS defines state(term): the picker's current list and whether it
+// is the completed answer to the search for term. ready needs ALL of: the box
+// holds term; a finished successful /api/banks request whose decoded search
+// parameter equals term (entries are cleared before typing, so an earlier
+// term's request does not count; a failed request has no 2xx status); no
+// "Loading..." text outside the title buttons (belt and braces: an app that
+// shows a spinner over stale rows; no test needs it, because a pending search
+// has no finished request entry yet); and a title button or "No Results
+// Found".
+const pickerStateFnJS = `const fold = ` + foldSpaceJS + `;
+	const state = term => {
+		const q = fold(term);
+		const d = document.querySelector('` + pickerDialogSelector + `');
+		const input = d && d.querySelector('` + pickerSearchSelector + `');
+		const titles = d ? Array.from(d.querySelectorAll('` + pickerTitleSelector + `')) : [];
+		let text = '';
+		if (d) {
+			const c = d.cloneNode(true);
+			c.querySelectorAll('` + pickerTitleSelector + `').forEach(e => e.remove());
+			text = fold(c.textContent);
+		}
+		const pager = d && d.querySelector('` + pickerPaginationSelector + `');
+		const pages = pager ? Array.from(pager.querySelectorAll('li button')).filter(b => /^[0-9]+$/.test(fold(b.textContent))).length : 0;
+		const answered = performance.getEntriesByType('resource').some(e => {
+			let u;
+			try { u = new URL(e.name, location.href); } catch (x) { return false; }
+			return u.pathname.endsWith('` + pickerBanksPath + `') && fold(u.searchParams.get('search') || '') === q && e.responseStatus >= 200 && e.responseStatus < 300;
+		});
+		const ready = Boolean(input) && fold(input.value) === q && answered && !/loading\.\.\./i.test(text) && (titles.length > 0 || /no results found/i.test(text));
+		return {titles: titles, pages: pages, ready: ready};
+	};`
+
+// pickerReadyJS is true once the filter for term has completed.
+func pickerReadyJS(term string) string {
+	return `(function pickerReady() {
+	` + pickerStateFnJS + `
+	return state(` + jsString(term) + `).ready;
+})()`
 }
 
-func pickerMatchCountJS(name string) string { return pickerMatchesExpr(name) + `.length` }
-
-// pickerUniqueJS is true when at most one entry is named name.
-func pickerUniqueJS(name string) string { return `(` + pickerMatchCountJS(name) + `) <= 1` }
-
-// pickerClickJS clicks the entry named name only when exactly one matches.
-func pickerClickJS(name string) string {
-	return `(() => {
-		const m = ` + pickerMatchesExpr(name) + `;
-		if (m.length !== 1) { return false; }
-		m[0].click();
-		return true;
-	})()`
+// pickerChooseJS decides and clicks in ONE evaluation. It clicks (and returns
+// true) only when the filter is complete, fits on one page and exactly one
+// enabled title button's folded text equals name. Otherwise it clicks nothing
+// and records the reason in pickerOutcomeVar.
+func pickerChooseJS(name string) string {
+	return `(function pickerChoose() {
+	` + pickerStateFnJS + `
+	const s = state(` + jsString(name) + `);
+	const no = why => { ` + pickerOutcomeVar + ` = why; return false; };
+	if (!s.ready) { return no('unconfirmed'); }
+	if (s.pages > 1) { return no('multipage'); }
+	const m = s.titles.filter(b => fold(b.innerText) === fold(` + jsString(name) + `));
+	if (m.length > 1) { return no('ambiguous:' + m.length); }
+	if (m.length === 0) { return no('none'); }
+	if (m[0].disabled || m[0].getAttribute('aria-disabled') === 'true') { return no('disabled'); }
+	m[0].click();
+	return true;
+})()`
 }
 
 // markPickerSearchInputJS flags the picker's search box with
-// bankSearchMarkerAttr (so typeSearchTerm and bankSearchValueIsJS work on
-// it unchanged), returning true once found. Mirrors markBankSearchInputJS but
-// looks only inside dialogs and accepts any label containing "search".
+// bankSearchMarkerAttr (so typeSearchTerm and bankSearchValueIsJS work on it
+// unchanged), returning true once found.
 func markPickerSearchInputJS() string {
 	return `(() => {
 		document.querySelectorAll('input[` + bankSearchMarkerAttr + `]').forEach(i => i.removeAttribute('` + bankSearchMarkerAttr + `'));
-		const inputs = Array.from(document.querySelectorAll('[role="dialog"] input')).filter(i => i.type !== 'checkbox' && i.type !== 'radio' && i.type !== 'hidden');
-		const has = s => (s || '').toLowerCase().includes('search');
-		const labelText = i => Array.from(i.labels || []).map(l => l.textContent).join(' ');
-		const target = inputs.find(i => has(i.getAttribute('placeholder')))
-			|| inputs.find(i => has(i.getAttribute('aria-label')))
-			|| inputs.find(i => has(labelText(i)))
-			|| inputs.find(i => i.type === 'search');
-		if (!target) { return false; }
-		target.setAttribute('` + bankSearchMarkerAttr + `', '1');
+		const i = document.querySelector('` + pickerDialogSelector + ` ` + pickerSearchSelector + `');
+		if (!i) { return false; }
+		i.setAttribute('` + bankSearchMarkerAttr + `', '1');
 		return true;
 	})()`
 }
 
-// pickerStableJS is a stateful poll predicate, true only once the picker list
-// has been unchanged for bankSearchStableMS. With a flagged search box the
-// input must also equal term. Without one, every evaluation scrolls the
-// dialog's scrollable containers to the bottom and presses a "load more"
-// control, so lazily loaded rows keep arriving until the list stops changing.
-// The "load more" control is only the last candidate and never an entry named
-// term; a different bank named like a load-more control that happens to be the
-// last row would still be pressed (the real DOM is unverified).
-func pickerStableJS(term string) string {
-	return `(() => {
-		const i = document.querySelector('` + bankSearchSelector + `');
-		if (i) {
-			if (` + foldSpaceJS + `(i.value) !== ` + foldSpaceJS + `(` + jsString(term) + `)) { window.__pdf2qtiPickerStable = null; return false; }
-		} else {
-			document.querySelectorAll('[role="dialog"] *').forEach(e => { if (e.scrollHeight > e.clientHeight + 1) { e.scrollTop = e.scrollHeight; } });
-			// A bank entry is also a candidate, so a bank literally named
-			// "Load more" must not be pressed as pagination: the control
-			// must be the LAST candidate (it sits after the rows) and must
-			// not carry the name being searched for.
-			const all = ` + pickerCandidatesExpr + `;
-			const more = all[all.length - 1];
-			if (more && ` + pickerLoadMoreRe + `.test(` + foldSpaceJS + `(more.innerText)) && !more.disabled
-				&& ` + foldSpaceJS + `(more.innerText).toLowerCase() !== ` + foldSpaceJS + `(` + jsString(term) + `).toLowerCase()) { more.click(); }
-		}
-		const sig = ` + pickerCandidatesExpr + `.map(e => ` + foldSpaceJS + `(e.innerText)).join('\n');
-		const now = Date.now();
-		const s = window.__pdf2qtiPickerStable;
-		if (!s || s.sig !== sig || s.term !== ` + jsString(term) + `) {
-			window.__pdf2qtiPickerStable = {sig: sig, term: ` + jsString(term) + `, since: now};
-			return false;
-		}
-		return now - s.since >= ` + bankSearchStableMS + `;
-	})()`
-}
+// pickerResetTimingsJS empties the resource timing buffer (so only requests
+// made from now on can answer the search) and makes room for the page's
+// requests.
+const pickerResetTimingsJS = `(() => { performance.clearResourceTimings(); performance.setResourceTimingBufferSize(1000); return true; })()`
 
-// pickerSearchTasks types name into the picker's search box. When the dialog
-// has none within pickerSearchLocateTimeout it does nothing (the stability
-// check then scrolls instead); that is not an error.
-func pickerSearchTasks(name string) chromedp.Action[chromedp.Void] {
-	term := strings.TrimSpace(name)
+// pickerSearchTasks waits for the picker's search box (errPickerNoSearchBox
+// when it never appears), clears the resource timings and types term.
+func pickerSearchTasks(term string, boxWait time.Duration) chromedp.Action[chromedp.Void] {
 	return func(ctx context.Context, t *chromedp.Target) (chromedp.Void, error) {
-		if term == "" {
-			return chromedp.Void{}, nil
-		}
 		fail := func(err error) (chromedp.Void, error) {
 			return chromedp.Void{}, fmt.Errorf("search the Item Bank picker for %q: %w", term, err)
 		}
-		if _, err := chromedp.Poll[chromedp.Void](markPickerSearchInputJS(), chromedp.WithPollingTimeout(pickerSearchLocateTimeout))(ctx, t); err != nil {
+		if _, err := chromedp.Poll[chromedp.Void](markPickerSearchInputJS(), chromedp.WithPollingTimeout(boxWait))(ctx, t); err != nil {
 			if isTimeoutLike(err) && ctx.Err() == nil {
-				return chromedp.Void{}, nil
+				return fail(errPickerNoSearchBox)
 			}
+			return fail(err)
+		}
+		if _, err := chromedp.Evaluate[bool](pickerResetTimingsJS)(ctx, t); err != nil {
 			return fail(err)
 		}
 		if err := typeSearchTerm(ctx, t, term, markPickerSearchInputJS()); err != nil {
@@ -164,33 +175,55 @@ func pickerSearchTasks(name string) chromedp.Action[chromedp.Void] {
 // selectPickerBank picks the bank named name in the open picker dialog (see
 // the file comment for the rules).
 func (c ChromedpImporter) selectPickerBank(ctx context.Context, run chromedpRun, name string) error { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
-	if err := runResilient(ctx, run, pickerSearchTasks(name)); err != nil {
+	term := strings.TrimSpace(name)
+	if term == "" {
+		return errors.New("item bank name is empty")
+	}
+	boxWait, filterWait := pickerBoxTimeout, pickerFilterTimeout
+	if c.pickerBoxWait > 0 {
+		boxWait = c.pickerBoxWait
+	}
+	if c.pickerFilterWait > 0 {
+		filterWait = c.pickerFilterWait
+	}
+	if err := runResilient(ctx, run, pickerSearchTasks(term, boxWait)); err != nil {
 		return err
 	}
-	settled, err := c.evaluatePollBool(ctx, run, pickerStableJS(name), pickerSettledWait)
+	notConfirmed := func(why string) error {
+		return fmt.Errorf("%w: %q in the Item Bank picker (%s)", errListNotConfirmed, term, why)
+	}
+	ready, err := c.evaluatePollBool(ctx, run, pickerReadyJS(term), filterWait)
 	if err != nil {
-		return fmt.Errorf("check Item Bank picker list for %q: %w", name, err)
+		return fmt.Errorf("check Item Bank picker list for %q: %w", term, err)
 	}
-	if !settled {
-		return fmt.Errorf("%w: %q in the Item Bank picker", errListNotConfirmed, name)
+	if !ready {
+		return notConfirmed(pickerNotConfirmedHint)
 	}
-	unique, err := c.evaluateBool(ctx, run, pickerUniqueJS(name))
+	clicked, err := c.evaluateBool(ctx, run, pickerChooseJS(term))
 	if err != nil {
 		return err
 	}
-	if !unique {
+	if clicked {
+		return nil
+	}
+	var why string
+	if err := runResilient(ctx, run, evaluateInto(`String(`+pickerOutcomeVar+` || '')`, &why)); err != nil {
+		return fmt.Errorf("explain Item Bank picker result for %q: %w", term, err)
+	}
+	switch {
+	case why == "unconfirmed":
+		return notConfirmed("the list changed before it could be chosen from")
+	case why == "multipage":
+		return notConfirmed("more than one page of results, so a match could be on another page")
+	case strings.HasPrefix(why, "ambiguous:"):
 		var n int
-		if err := runResilient(ctx, run, evaluateInto(pickerMatchCountJS(name), &n)); err != nil {
-			return fmt.Errorf("count Item Banks named %q in picker: %w", name, err)
+		if _, err := fmt.Sscanf(why, "ambiguous:%d", &n); err != nil {
+			n = 2
 		}
-		return newAmbiguousBankErr(n, name)
+		return newAmbiguousBankErr(n, term)
+	case why == "disabled":
+		return fmt.Errorf("item bank %q in the picker is disabled", term)
+	default:
+		return fmt.Errorf("item bank %q not found in picker", term)
 	}
-	ok, err := c.evaluatePollBool(ctx, run, pickerClickJS(name), pickerClickWait)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("item bank %q not found in picker", name)
-	}
-	return nil
 }

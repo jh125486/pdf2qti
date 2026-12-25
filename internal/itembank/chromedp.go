@@ -30,7 +30,13 @@ type ChromedpImporter struct {
 	// countPollTimeout overrides how long pollBankItemCount waits for the
 	// list count to match on each attempt (default 30s); tests shorten it so
 	// a never-matching count does not take 3 x 30s.
-	countPollTimeout  time.Duration
+	countPollTimeout time.Duration
+	// pickerBoxWait and pickerFilterWait override how long selectPickerBank
+	// waits for the picker's search box (default pickerBoxTimeout) and for the
+	// filter to complete (default pickerFilterTimeout); tests shorten them for
+	// cases that are expected to fail.
+	pickerBoxWait     time.Duration
+	pickerFilterWait  time.Duration
 	renameBank        func(context.Context, string, string) error
 	quizLocation      func(context.Context) (string, error)
 	quizExists        func(context.Context, string) (bool, error)
@@ -843,8 +849,10 @@ func (c ChromedpImporter) CreateRandomQuiz(ctx context.Context, req *QuizRequest
 	// 240s left only ~13s once ensureSession and the corrected
 	// confirmQuizPersisted math are actually counted.
 	//
-	// The picker search (selectPickerBank) adds up to ~15s of steady-state
-	// time (box locate, typing, 3s stability window), so the budget is 360s.
+	// The picker selection (selectPickerBank) replaces the old 15s poll with
+	// at most ~83s (10s search box, 3 typing attempts of 5s+6s, 10s for the
+	// typed value, 30s for the filter to complete; typically 2-3s), so the
+	// 227s worst case above becomes ~295s and the budget stays 360s.
 	browser, workCancel := context.WithTimeout(browser, 360*time.Second)
 	defer workCancel()
 	run := c.run
@@ -945,12 +953,12 @@ func (c ChromedpImporter) CreateRandomQuiz(ctx context.Context, req *QuizRequest
 			// Wait for the picker dialog itself to render before searching it
 			// for the bank entry — nothing previously waited between opening
 			// the picker and clicking inside it.
-			if err := runResilient(ctx, run, chromedp.WaitVisible(chromedp.CSS(`[role="dialog"]`))); err != nil {
+			if err := runResilient(ctx, run, chromedp.WaitVisible(chromedp.CSS(pickerDialogSelector))); err != nil {
 				return err
 			}
-			// The picker lists banks through its own paginated/scrolling
-			// list, so the bank is found by searching (or scrolling), never by
-			// reading only what rendered first; see selectPickerBank.
+			// The picker lists banks 50 per page, so the bank is found by
+			// searching, never by reading only what rendered first; see
+			// selectPickerBank.
 			return c.selectPickerBank(ctx, run, strings.TrimSpace(req.BankName))
 		}},
 		// Mirrors the Import-button pattern above: wait for the button to
