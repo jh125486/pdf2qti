@@ -57,6 +57,7 @@ func TestNormalize_Preformatted(t *testing.T) {
 		{name: "one line differs from two", in: "<pre>if ready: run()</pre>", want: "if ready: run()"},
 		{name: "code inside pre, attribute spaces untouched", in: "<pre class=\"a b\"><code class=\"c d\">x\n\ty</code></pre>", want: "`x\n\ty`"},
 		{name: "br, CRLF and non-breaking spaces", in: "<pre>a<br>b\r\n&nbsp;c</pre>", want: "a\nb\n c"},
+		{name: "whitespace written as character references", in: "<pre>if ready:&#10;&#32;&#x20;run()&NewLine;&Tab;x&#xA;&nbsp;y &#60;b&#62;</pre>", want: "if ready:\n  run()\n\tx\n y <b>"},
 		{name: "first line break and line-end spaces are not content", in: "<pre>\na  \nb</pre>", want: "a\nb"},
 		{name: "escaped tag text survives", in: "<pre>#include &lt;stdio.h&gt;\nint x;</pre>", want: "#include <stdio.h>\nint x;"},
 	} {

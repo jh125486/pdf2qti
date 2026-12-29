@@ -73,6 +73,55 @@ func withRunTimeout(ctx context.Context, timeout time.Duration) (context.Context
 	return context.WithTimeout(ctx, timeout)
 }
 
+// growingBudget is an automatic time limit that can be raised once the amount
+// of work is known, which a context.WithTimeout deadline cannot.
+type growingBudget struct {
+	mu    sync.Mutex
+	start time.Time
+	total time.Duration
+	timer *time.Timer
+}
+
+type growingBudgetKey struct{}
+
+// withGrowingBudget returns ctx cancelled after total, unless raiseBudget
+// extends it first. Expiry has context.DeadlineExceeded as its cause (see
+// budgetError). An explicit --timeout still applies through the parent context.
+func withGrowingBudget(ctx context.Context, total time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	b := &growingBudget{start: time.Now(), total: total}
+	b.timer = time.AfterFunc(total, func() { cancel(context.DeadlineExceeded) })
+	return context.WithValue(ctx, growingBudgetKey{}, b), func() {
+		b.timer.Stop()
+		cancel(context.Canceled)
+	}
+}
+
+// raiseBudget raises ctx's growing budget to total, counted from its start. It
+// never lowers it, and does nothing when it has expired or ctx has none.
+func raiseBudget(ctx context.Context, total time.Duration) {
+	b, ok := ctx.Value(growingBudgetKey{}).(*growingBudget)
+	if !ok {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if total <= b.total || !b.timer.Stop() {
+		return
+	}
+	b.total = total
+	b.timer.Reset(time.Until(b.start.Add(total)))
+}
+
+// budgetError makes an error caused by an expired growing budget say so, since
+// the context itself only reports "canceled".
+func budgetError(ctx context.Context, err error) error {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || !errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
+}
+
 // TimeoutError reports a run cut off by its explicit time limit. It names the
 // step that was in progress and what the caller must check before retrying.
 type TimeoutError struct {

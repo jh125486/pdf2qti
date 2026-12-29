@@ -260,6 +260,9 @@ func readBankEntries(ctx context.Context, run chromedpRun, detailURL string) ([]
 	if err != nil {
 		return nil, err
 	}
+	// The bank can hold far more than the package (append mode), and the
+	// automatic budget was sized before its count was known.
+	raiseBudget(ctx, verifyBudget(total))
 	pageSize := len(questions)
 	if pageSize == 0 && total > 0 {
 		return nil, fmt.Errorf("the bank holds %d questions but Canvas returned none on its first page", total)
@@ -376,7 +379,7 @@ func (c ChromedpImporter) VerifyBank(ctx context.Context, req *VerifyRequest) (r
 
 // readLiveBank drives the browser: it finds the bank (by id when known, else by
 // exact name through the searched list) and reads its questions.
-func (c ChromedpImporter) readLiveBank(ctx context.Context, req *VerifyRequest, expected int) (liveBank, error) { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
+func (c ChromedpImporter) readLiveBank(ctx context.Context, req *VerifyRequest, expected int) (bank liveBank, err error) { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
 	banksURL, err := canvasURL(req.BaseURL, req.CourseID, "/banks")
 	if err != nil {
 		return liveBank{}, err
@@ -386,8 +389,9 @@ func (c ChromedpImporter) readLiveBank(ctx context.Context, req *VerifyRequest, 
 		return liveBank{}, err
 	}
 	defer cancel()
-	browser, workCancel := context.WithTimeout(browser, quizBudget(req.Timeout, verifyBudget(expected)))
+	browser, workCancel := withGrowingBudget(browser, quizBudget(req.Timeout, verifyBudget(expected)))
 	defer workCancel()
+	defer func() { err = budgetError(browser, err) }()
 	run := c.run
 	if run == nil {
 		run = chromedp.Do

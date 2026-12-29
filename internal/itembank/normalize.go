@@ -63,10 +63,24 @@ const (
 
 var (
 	prePattern    = regexp.MustCompile(`(?is)(<pre(?:\s[^<>]*)?>)(.*?)(</pre\s*>)`)
-	preProtector  = strings.NewReplacer("\r\n", preNewline, "\n", preNewline, "\t", preTab, " ", preSpace, "\u00a0", preSpace, "&nbsp;", preSpace, "&#160;", preSpace)
+	preProtector  = strings.NewReplacer("\r\n", preNewline, "\n", preNewline, "\t", preTab, " ", preSpace, "\u00a0", preSpace, "\r", preNewline)
+	charReference = regexp.MustCompile(`&(?:#\d+|#[xX][[:xdigit:]]+|nbsp|Tab|NewLine);`)
 	preRestorer   = strings.NewReplacer(preNewline, "\n", preSpace, " ", preTab, "\t")
 	preLineEnding = regexp.MustCompile("[" + preSpace + preTab + "]+" + preNewline)
 )
+
+// protectPreText marks the whitespace of text inside <pre>, also where it is
+// written as a character reference such as &#10;. Other references stay as they
+// are, to be decoded after the tags are gone.
+func protectPreText(text string) string {
+	text = charReference.ReplaceAllStringFunc(text, func(ref string) string {
+		if decoded := html.UnescapeString(ref); strings.TrimSpace(decoded) == "" {
+			return decoded
+		}
+		return ref
+	})
+	return preProtector.Replace(text)
+}
 
 // protectPre marks the whitespace of every <pre> element's text. As in HTML, a
 // line break right after <pre> is not content; spaces at a line's end are
@@ -78,7 +92,7 @@ func protectPre(raw string) string {
 		var b strings.Builder
 		last := 0
 		for _, loc := range htmlTagPattern.FindAllStringIndex(body, -1) {
-			b.WriteString(preProtector.Replace(body[last:loc[0]]))
+			b.WriteString(protectPreText(body[last:loc[0]]))
 			if tag := body[loc[0]:loc[1]]; !strings.HasPrefix(tag, "<!--") && tagName(body, loc) == "br" {
 				b.WriteString(preNewline)
 			} else {
@@ -86,7 +100,7 @@ func protectPre(raw string) string {
 			}
 			last = loc[1]
 		}
-		b.WriteString(preProtector.Replace(body[last:]))
+		b.WriteString(protectPreText(body[last:]))
 		text := preLineEnding.ReplaceAllString(strings.TrimPrefix(b.String(), preNewline), preNewline)
 		return parts[1] + text + parts[3]
 	})

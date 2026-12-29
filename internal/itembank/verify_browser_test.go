@@ -193,6 +193,9 @@ func TestReadBankEntries_Chrome(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// Sized for a small package, as in append mode.
+			tab, stop := withGrowingBudget(tab, verifyBudget(1))
+			t.Cleanup(stop)
 			got, err := readBankEntries(tab, chromedp.Do, srv.URL+"/courses/7/banks/55")
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
@@ -205,6 +208,9 @@ func TestReadBankEntries_Chrome(t *testing.T) {
 			}
 			if len(got) != tt.wantCount {
 				t.Fatalf("readBankEntries() = %d questions, want %d", len(got), tt.wantCount)
+			}
+			if b := tab.Value(growingBudgetKey{}).(*growingBudget); b.total != verifyBudget(tt.wantCount) {
+				t.Fatalf("budget = %v, want %v for the live bank's %d questions", b.total, verifyBudget(tt.wantCount), tt.wantCount)
 			}
 			for i, q := range got {
 				want := fmt.Sprintf("Question %d about `read()`", i+1)

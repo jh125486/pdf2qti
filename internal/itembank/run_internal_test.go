@@ -107,3 +107,44 @@ func TestWorkflows_RejectNegativeTimeout(t *testing.T) {
 		t.Errorf("CreateRandomQuiz() error = %v", err)
 	}
 }
+
+// TestGrowingBudget: raising the budget moves its expiry, counted from the start;
+// lowering it does nothing; an expiry reads as a deadline.
+func TestGrowingBudget(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name  string
+		raise time.Duration
+		want  time.Duration
+	}{
+		{name: "not raised", want: time.Minute},
+		{name: "raised", raise: 5 * time.Minute, want: 5 * time.Minute},
+		{name: "never lowered", raise: time.Second, want: time.Minute},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				ctx, cancel := withGrowingBudget(t.Context(), time.Minute)
+				defer cancel()
+				time.Sleep(30 * time.Second)
+				raiseBudget(ctx, tt.raise)
+				<-ctx.Done()
+				if got := time.Since(start); got != tt.want {
+					t.Fatalf("expired after %v, want %v", got, tt.want)
+				}
+				if err := budgetError(ctx, ctx.Err()); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("budgetError() = %v, want a deadline error", err)
+				}
+			})
+		})
+	}
+	t.Run("cancelled by the caller is not an expiry", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := withGrowingBudget(t.Context(), time.Minute)
+		cancel()
+		if err := budgetError(ctx, ctx.Err()); errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("budgetError() = %v, want plain cancellation", err)
+		}
+	})
+}

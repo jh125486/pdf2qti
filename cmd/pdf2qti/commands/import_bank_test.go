@@ -383,6 +383,7 @@ func TestImportBankCmdRun_Timeout(t *testing.T) {
 		name        string
 		timeout     time.Duration
 		quizCount   int
+		dryRun      bool
 		wantErr     string
 		wantLimited bool
 	}{
@@ -390,6 +391,8 @@ func TestImportBankCmdRun_Timeout(t *testing.T) {
 		{name: "limit reaches the importer", timeout: time.Hour, wantLimited: true},
 		{name: "limit reaches the quiz phases too", timeout: time.Hour, quizCount: 2, wantLimited: true},
 		{name: "negative limit is rejected", timeout: -time.Second, wantErr: "--timeout: timeout must not be negative"},
+		{name: "limit used up by reading the package", timeout: time.Nanosecond, wantErr: "waiting to start the import"},
+		{name: "limit used up by reading the package in a dry run", timeout: time.Nanosecond, dryRun: true, wantErr: "waiting to start the import"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -400,7 +403,7 @@ func TestImportBankCmdRun_Timeout(t *testing.T) {
 			cmd := &ImportBankCmd{
 				CourseID: "7", BankName: "Bank", Package: path, BaseURL: "https://canvas.example.edu",
 				BrowserURL: "http://127.0.0.1:9222", OnExisting: "append", CreateRandomQuiz: tt.quizCount,
-				Timeout: tt.timeout, importer: fake, quizCreator: quiz,
+				Timeout: tt.timeout, DryRun: tt.dryRun, importer: fake, quizCreator: quiz,
 			}
 			err := cmd.Run(t.Context(), &CLI{})
 			if tt.wantErr != "" {
@@ -408,7 +411,7 @@ func TestImportBankCmdRun_Timeout(t *testing.T) {
 					t.Fatalf("Run() error = %v, want %q", err, tt.wantErr)
 				}
 				if fake.got != nil {
-					t.Fatal("Import() ran despite an invalid --timeout")
+					t.Fatal("Import() ran despite an invalid or expired --timeout")
 				}
 				return
 			}

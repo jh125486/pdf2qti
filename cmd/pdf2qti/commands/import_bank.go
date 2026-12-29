@@ -78,6 +78,9 @@ func (c *ImportBankCmd) Run(ctx context.Context, _ *CLI) error { //nolint:gocycl
 		return fmt.Errorf("--create-random-quiz=%d exceeds package question count %d", c.CreateRandomQuiz, packageInfo.ItemCount)
 	}
 	logger := loggerFrom(ctx)
+	if _, err := budget.remaining("the import", noChangeAdvice); err != nil {
+		return err
+	}
 	if c.DryRun {
 		if c.CreateRandomQuiz > 0 {
 			logger.Info("would import QTI package and create random quiz", "file", c.Package, "course", c.CourseID, "bank", c.BankName, "create_random_quiz", c.CreateRandomQuiz, "quiz_title", itembank.QuizTitle(packageInfo.Title))
