@@ -36,6 +36,32 @@ func TestNormalizeHTML_Table(t *testing.T) {
 		{name: "comment dropped", in: "a<!-- note -->b", want: "ab"},
 		{name: "attributes dropped", in: `<p class="x" style="y">hi</p>`, want: "hi"},
 		{name: "less-than sign in prose", in: "if a < b then", want: "if a < b then"},
+		{name: "superscript is kept so 2<sup>10</sup> differs from 210", in: "2<sup>10</sup>", want: "2⟦sup⟧10⟦/sup⟧"},
+		{name: "subscript is kept", in: "H<sub>2</sub>O", want: "H⟦sub⟧2⟦/sub⟧O"},
+		{name: "sup and sub markup is canonical: case and attributes ignored", in: `x<SUP class="a">2</Sup> y<SUB id=b>i</SUB>`, want: "x⟦sup⟧2⟦/sup⟧ y⟦sub⟧i⟦/sub⟧"},
+		{name: "image with src becomes a placeholder with its alt", in: `<img src="https://a.example/1.png" alt="A pipe">`, want: "⟦image: A pipe⟧"},
+		{name: "rewritten src and attribute order do not matter", in: `<img alt='A pipe' class=x src=/files/2.png />`, want: "⟦image: A pipe⟧"},
+		{name: "unquoted alt and entities in alt", in: `<img src=x alt=pipe>|<img src="y" alt="a &amp; b">`, want: "⟦image: pipe⟧|⟦image: a & b⟧"},
+		{name: "image without alt", in: `<img src="x"><img src="y" alt="">`, want: "⟦image⟧⟦image⟧"},
+		{name: "image without src stays text", in: `<img alt="x">`, want: `<img alt="x">`},
+		{name: "src named inside the alt value is not a src", in: `<img alt="see src='x'">`, want: `<img alt="see src='x'">`},
+		{name: "escaped sup text is not markup", in: "2&lt;sup&gt;10&lt;/sup&gt;", want: "2<sup>10</sup>"},
+		{name: "literal brackets are escaped so the marker cannot be forged", in: "a ⟦sup⟧ b", want: "a ⟦⟦sup⟦⟧ b"},
+		{name: "a closing bracket inside the alt differs from one after the image", in: `<img src=a alt="a⟧">`, want: "⟦image: a⟦⟧⟧"},
+		{name: "a closing bracket after the image", in: `<img src=a alt="a">⟧`, want: "⟦image: a⟧⟦⟧"},
+		{name: "a raw private-use character is not a marker", in: "x\ue003y", want: "x[U+E003]y"},
+		{name: "private-use references are not markers, in any spelling", in: "&#57347; &#xe003; &#X00E003 &#0000057347;z &#57344;", want: "[U+E003] [U+E003] [U+E003] [U+E003]z [U+E000]"},
+		{name: "other numeric references still decode", in: "&#65;&#x42;&#57354;&#xFFFFFFFFFF;", want: "AB\ue00a\ufffd"},
+		{name: "alt entity for a non-breaking space equals the literal one", in: "<img src=a alt=\"a&nbsp;b\">|<img src=b alt=\"a\u00a0b\">", want: "⟦image: a b⟧|⟦image: a b⟧"},
+		{name: "a blank alt of non-breaking spaces is no alt", in: `<img src=a alt="&nbsp;">`, want: "⟦image⟧"},
+		{name: "alt is not decoded twice", in: `<img src=a alt="&amp;lt;">`, want: "⟦image: &lt;⟧"},
+		{name: "a less-than sign in a quoted value", in: `<img src="a.png" alt="i < n">`, want: "⟦image: i < n⟧"},
+		{name: "less-than before the closing quote", in: `<img src="a.png" alt="n <">`, want: "⟦image: n <⟧"},
+		{name: "pre with a greater-than in an attribute drops the first line break", in: "<pre title=\"a > b\">\nx</pre>", want: "x"},
+		{name: "greater-than inside a double-quoted attribute value", in: `<img src="a" alt="x > y">`, want: "⟦image: x > y⟧"},
+		{name: "greater-than inside a single-quoted attribute value", in: `<span title='a > b'>text</span>`, want: "text"},
+		{name: "a stray quote makes it text, not a tag", in: `<b it's>x`, want: `<b it's>x`},
+		{name: "data-src is not src", in: `<img data-src="x" alt="a">`, want: `<img data-src="x" alt="a">`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -80,9 +106,22 @@ func TestNormalizePackageHTML_Table(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
 		name, in, want string
+		// live, when set, is how Canvas serves the same text: it must normalize
+		// to want as well.
+		live string
 	}{
 		{name: "balanced markup is stripped as usual", in: "<p>Call <code>read()</code> now</p>", want: "Call `read()` now"},
-		{name: "void tags are markup", in: "a<br>b<br/>c<hr>d<img src=x>e", want: "a b c d<img src=x>e"},
+		{name: "void tags are markup", in: "a<br>b<br/>c<hr>d<img src=x>e<img>", want: "a b c d⟦image⟧e<img>"},
+		{name: "image src may be rewritten", in: `<img src="a.png" alt="Pipe">`, want: "⟦image: Pipe⟧", live: `<img alt="Pipe" src="https://canvas.example/x.png">`},
+		{name: "a less-than sign in alt equals its escaped form with a rewritten src", in: `<img src="a.png" alt="i < n">`, want: "⟦image: i < n⟧", live: `<img alt="i &lt; n" src="https://canvas.example/x.png">`},
+		{name: "sup and sub survive pairing", in: "2<SUP>10</SUP> H<sub class=a>2</sub>O", want: "2⟦sup⟧10⟦/sup⟧ H⟦sub⟧2⟦/sub⟧O", live: `2<sup>10</sup> H<sub>2</sub>O`},
+		{name: "sup, written the same way live", in: "2<sup>10</sup>", want: "2⟦sup⟧10⟦/sup⟧", live: "2<sup>10</sup>"},
+		{name: "an unclosed paragraph tag stays text, so its loss is reported (the closing tag pairs with the nearest open one)", in: "<p>Use the <p> tag</p>", want: "<p>Use the tag"},
+		{name: "a bare paragraph choice is text", in: "<p>", want: "<p>"},
+		{name: "a bare item choice is text", in: "<li>", want: "<li>"},
+		{name: "a tag named inside a div is text", in: "<div>The <p> tag</div>", want: "The <p> tag"},
+		{name: "text after a closed pair stays text", in: "<p>a</p> then the <p> tag is dropped", want: "a then the <p> tag is dropped"},
+		{name: "unclosed list item is text", in: "<ul><li>a<li>b</ul>", want: "<li>a<li>b"},
 		{name: "unclosed listed tag is prose", in: "Explain why goto <label> is discouraged", want: "Explain why goto <label> is discouraged"},
 		{name: "unclosed paragraph is prose", in: "<p>one<p>two", want: "<p>one<p>two"},
 		{name: "a stray closing tag is prose", in: "text </span> more", want: "text </span> more"},
@@ -96,6 +135,11 @@ func TestNormalizePackageHTML_Table(t *testing.T) {
 			t.Parallel()
 			if got := itembank.NormalizePackageHTML(tt.in); got != tt.want {
 				t.Fatalf("NormalizePackageHTML(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+			if tt.live != "" {
+				if got := itembank.NormalizeHTML(tt.live); got != tt.want {
+					t.Fatalf("NormalizeHTML(%q) = %q, want %q", tt.live, got, tt.want)
+				}
 			}
 		})
 	}
@@ -315,6 +359,57 @@ func TestParseBankEntries_Table(t *testing.T) {
 	}
 }
 
+// TestParseBankEntries_Shapes: an entry whose data has an unexpected shape never
+// breaks the page; it is reported as a question that cannot be compared.
+func TestParseBankEntries_Shapes(t *testing.T) {
+	t.Parallel()
+	normal := `{"id":"n","entry_type":"Item","entry":{"item_body":"Pick one","user_response_type":"Uuid","interaction_data":{"choices":[{"id":"a","position":1,"item_body":"one"}]},"scoring_data":{"value":"a"}}}`
+	for _, tt := range []struct {
+		name, entry string
+		want        itembank.Question
+	}{
+		{name: "ordering keyed by id, whatever the response type says",
+			entry: `{"id":"o","entry_type":"Item","entry":{"item_body":"Order these","interaction_type_slug":"ordering","user_response_type":"Uuid","interaction_data":{"choices":{"u1":{"id":"u1","item_body":"first"},"u2":{"id":"u2","item_body":"second"}}},"scoring_data":{"value":["u1","u2"]}}}`,
+			want:  itembank.Question{Kind: itembank.KindOther, Other: "question type Ordering", Stem: "Order these"}},
+		{name: "ordering without a slug but with an object of choices",
+			entry: `{"id":"o","entry_type":"Item","entry":{"item_body":"Order these","user_response_type":"MultipleUuid","interaction_data":{"choices":{"u1":{"id":"u1","item_body":"first"}}},"scoring_data":{"value":["u1"]}}}`,
+			want:  itembank.Question{Kind: itembank.KindOther, Other: "choice question whose choices could not be read", Unreadable: true, Stem: "Order these"}},
+		{name: "interaction data that is a list",
+			entry: `{"id":"x","entry_type":"Item","entry":{"item_body":"Odd","user_response_type":"Uuid","interaction_data":[1],"scoring_data":{"value":"a"}}}`,
+			want:  itembank.Question{Kind: itembank.KindOther, Other: "choice question whose choices could not be read", Unreadable: true, Stem: "Odd"}},
+		{name: "interaction data that is a string, on an essay",
+			entry: `{"id":"x","entry_type":"Item","entry":{"item_body":"Essay?","user_response_type":"Essay","interaction_data":"none","scoring_data":{}}}`,
+			want:  itembank.Question{Kind: itembank.KindOther, Other: "question type Essay", Stem: "Essay?"}},
+		{name: "interaction data that is null, on true/false",
+			entry: `{"id":"x","entry_type":"Item","entry":{"item_body":"So?","user_response_type":"Boolean","interaction_data":null,"scoring_data":{"value":true}}}`,
+			want:  itembank.Question{Kind: itembank.KindTrueFalse, Stem: "So?", Correct: []string{"true"}}},
+		{name: "null answer of a true/false question is not false",
+			entry: `{"id":"x","entry_type":"Item","entry":{"item_body":"So?","user_response_type":"Boolean","scoring_data":{"value":null}}}`,
+			want:  itembank.Question{Kind: itembank.KindOther, Other: "true/false question without a readable answer", Unreadable: true, Stem: "So?"}},
+		{name: "missing answer of a true/false question",
+			entry: `{"id":"x","entry_type":"Item","entry":{"item_body":"So?","user_response_type":"Boolean","scoring_data":{}}}`,
+			want:  itembank.Question{Kind: itembank.KindOther, Other: "true/false question without a readable answer", Unreadable: true, Stem: "So?"}},
+		{name: "answer of a true/false question that is not a bool",
+			entry: `{"id":"x","entry_type":"Item","entry":{"item_body":"So?","user_response_type":"Boolean","scoring_data":{"value":"true"}}}`,
+			want:  itembank.Question{Kind: itembank.KindOther, Other: "true/false question without a readable answer", Unreadable: true, Stem: "So?"}},
+		{name: "null choices are no choices",
+			entry: `{"id":"x","entry_type":"Item","entry":{"item_body":"None","user_response_type":"Uuid","interaction_data":{"choices":null},"scoring_data":{"value":"a"}}}`,
+			want:  itembank.Question{Kind: itembank.KindSingle, Stem: "None", Correct: []string{"(unknown choice a)"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			total, got, err := itembank.ParseBankEntries([]byte(`{"total":2,"entries":[` + tt.entry + `,` + normal + `]}`))
+			if err != nil {
+				t.Fatalf("ParseBankEntries() error = %v: the page must still decode", err)
+			}
+			wantNormal := itembank.Question{Kind: itembank.KindSingle, Stem: "Pick one", Choices: []string{"one"}, Correct: []string{"one"}}
+			if total != 2 || len(got) != 2 || !reflect.DeepEqual(got[0], tt.want) || !reflect.DeepEqual(got[1], wantNormal) {
+				t.Fatalf("questions = %+v\nwant %+v and %+v", got, tt.want, wantNormal)
+			}
+		})
+	}
+}
+
 func q(number int, kind itembank.QuestionKind, stem string, choices []string, correct ...string) itembank.Question {
 	return itembank.Question{Number: number, Kind: kind, Stem: stem, Choices: choices, Correct: correct}
 }
@@ -387,6 +482,24 @@ func TestCompare_Table(t *testing.T) {
 			want: []itembank.DifferenceKind{itembank.DiffMissing}},
 		{name: "numeric question came back as multiple choice", pkg: []itembank.Question{{Number: 2, Kind: itembank.KindOther, Other: "numeric", Stem: "How many bytes?"}}, live: []itembank.Question{q(0, itembank.KindSingle, "How many bytes?", abc, "a")},
 			want: []itembank.DifferenceKind{itembank.DiffType}, wantWarnings: []string{"question 2 (numeric): key/choices not verified"}},
+		{name: "live-only ordering question is fine when appending", pkg: []itembank.Question{mc(1, "one")}, live: []itembank.Question{mc(0, "one"), {Kind: itembank.KindOther, Other: "question type Ordering", Stem: "Order these"}}, appendMode: true},
+		{name: "live-only ordering question is an extra otherwise", pkg: []itembank.Question{mc(1, "one")}, live: []itembank.Question{mc(0, "one"), {Kind: itembank.KindOther, Other: "question type Ordering", Stem: "Order these"}},
+			want: []itembank.DifferenceKind{itembank.DiffExtra}},
+		{name: "real superscript against real superscript", pkg: []itembank.Question{mc(1, itembank.NormalizePackageHTML("Compute 2<sup>10</sup> exactly"))}, live: []itembank.Question{mc(0, itembank.NormalizeHTML("Compute 2<SUP class=x>10</SUP> exactly"))}},
+		{name: "real superscript against escaped text", pkg: []itembank.Question{mc(1, itembank.NormalizePackageHTML("Compute 2<sup>10</sup> exactly"))}, live: []itembank.Question{mc(0, itembank.NormalizeHTML("Compute 2&lt;sup&gt;10&lt;/sup&gt; exactly"))},
+			want: []itembank.DifferenceKind{itembank.DiffStem}},
+		{name: "real superscript against lost markup", pkg: []itembank.Question{mc(1, itembank.NormalizePackageHTML("Compute 2<sup>10</sup> exactly"))}, live: []itembank.Question{mc(0, itembank.NormalizeHTML("Compute 210 exactly"))},
+			want: []itembank.DifferenceKind{itembank.DiffStem}, wantText: []string{"⟦sup⟧10⟦/sup⟧"}},
+		{name: "essay against a live question whose key could not be read", pkg: []itembank.Question{{Number: 3, Kind: itembank.KindOther, Other: "short answer or essay", Stem: "Explain."}},
+			live: []itembank.Question{{Kind: itembank.KindOther, Other: "true/false question without a readable answer", Unreadable: true, Stem: "Explain."}},
+			want: []itembank.DifferenceKind{itembank.DiffType}, wantWarnings: []string{"question 3 (short answer or essay): key/choices not verified"}},
+		{name: "append: an unreadable live question does not take the place of the good essay, either order", pkg: []itembank.Question{{Number: 3, Kind: itembank.KindOther, Other: "short answer or essay", Stem: "Explain."}},
+			live: []itembank.Question{{Kind: itembank.KindOther, Other: "true/false question without a readable answer", Unreadable: true, Stem: "Explain."}, {Kind: itembank.KindOther, Other: "question type RichText", Stem: "Explain."}}, appendMode: true, wantWarnings: []string{"question 3 (short answer or essay): key/choices not verified"}},
+		{name: "append: the good essay first, then the unreadable one", pkg: []itembank.Question{{Number: 3, Kind: itembank.KindOther, Other: "short answer or essay", Stem: "Explain."}},
+			live: []itembank.Question{{Kind: itembank.KindOther, Other: "question type RichText", Stem: "Explain."}, {Kind: itembank.KindOther, Other: "true/false question without a readable answer", Unreadable: true, Stem: "Explain."}}, appendMode: true, wantWarnings: []string{"question 3 (short answer or essay): key/choices not verified"}},
+		{name: "essay against a live question type that is unsupported: only a warning", pkg: []itembank.Question{{Number: 3, Kind: itembank.KindOther, Other: "short answer or essay", Stem: "Explain."}},
+			live:         []itembank.Question{{Kind: itembank.KindOther, Other: "question type Ordering", Stem: "Explain."}},
+			wantWarnings: []string{"question 3 (short answer or essay): key/choices not verified"}},
 		{name: "extra live essay is still an extra", pkg: nil, live: []itembank.Question{{Kind: itembank.KindOther, Other: "question type RichText", Stem: "Essay"}},
 			want: []itembank.DifferenceKind{itembank.DiffExtra}},
 	} {

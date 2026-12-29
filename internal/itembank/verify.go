@@ -126,17 +126,42 @@ type liveEntry struct {
 		ItemBody         string `json:"item_body"`
 		Title            string `json:"title"`
 		UserResponseType string `json:"user_response_type"`
-		Interaction      struct {
-			Choices []struct {
-				ID       string `json:"id"`
-				Position int    `json:"position"`
-				ItemBody string `json:"item_body"`
-			} `json:"choices"`
-		} `json:"interaction_data"`
-		Scoring struct {
+		// InteractionType names the question's kind more finely than
+		// UserResponseType (an ordering question is not told apart by it).
+		InteractionType string `json:"interaction_type_slug"`
+		// Interaction is kept raw: its shape depends on the question type, so
+		// it is decoded only for the types whose choices are read back.
+		Interaction json.RawMessage `json:"interaction_data"`
+		Scoring     struct {
 			Value json.RawMessage `json:"value"`
 		} `json:"scoring_data"`
 	} `json:"entry"`
+}
+
+type liveChoice struct {
+	ID       string `json:"id"`
+	Position int    `json:"position"`
+	ItemBody string `json:"item_body"`
+}
+
+// liveChoices decodes the choices of a choice question's interaction data.
+// Absent or null interaction data or choices are no choices; any other shape
+// than an array of choices (Canvas sends an object keyed by id for ordering
+// questions) is an error.
+func liveChoices(interaction json.RawMessage) ([]liveChoice, error) {
+	var data struct {
+		Choices json.RawMessage `json:"choices"`
+	}
+	if err := json.Unmarshal(interaction, &data); err != nil && len(interaction) > 0 {
+		return nil, err
+	}
+	var choices []liveChoice
+	if len(data.Choices) > 0 {
+		if err := json.Unmarshal(data.Choices, &choices); err != nil {
+			return nil, err
+		}
+	}
+	return choices, nil
 }
 
 // parseLiveEntryPage decodes one response of the bank-entries search.
@@ -155,24 +180,34 @@ func liveQuestion(e *liveEntry) Question {
 		q.Kind, q.Other = KindOther, "entry of type "+e.EntryType
 		return q
 	}
-	choiceText := make(map[string]string, len(e.Entry.Interaction.Choices))
-	choices := slices.Clone(e.Entry.Interaction.Choices)
-	sort.SliceStable(choices, func(i, j int) bool { return choices[i].Position < choices[j].Position })
-	for _, c := range choices {
-		n := NormalizeHTML(c.ItemBody)
-		choiceText[c.ID] = n
-		q.Choices = append(q.Choices, n)
+	if strings.EqualFold(e.Entry.InteractionType, "ordering") {
+		q.Kind, q.Other = KindOther, "question type Ordering"
+		return q
 	}
 	switch e.Entry.UserResponseType {
 	case "Boolean":
-		var value bool
-		if err := json.Unmarshal(e.Entry.Scoring.Value, &value); err != nil {
-			q.Kind, q.Other = KindOther, "true/false question without a readable answer"
+		// A null or missing value must not read as false.
+		var value *bool
+		if err := json.Unmarshal(e.Entry.Scoring.Value, &value); err != nil || value == nil {
+			q.Kind, q.Other, q.Unreadable = KindOther, "true/false question without a readable answer", true
 			return q
 		}
-		q.Kind, q.Choices = KindTrueFalse, nil
-		q.Correct = []string{fmt.Sprint(value)}
+		q.Kind = KindTrueFalse
+		q.Correct = []string{fmt.Sprint(*value)}
 	case "Uuid", "MultipleUuid":
+		live, err := liveChoices(e.Entry.Interaction)
+		if err != nil {
+			q.Kind, q.Other, q.Unreadable = KindOther, "choice question whose choices could not be read", true
+			return q
+		}
+		choiceText := make(map[string]string, len(live))
+		choices := slices.Clone(live)
+		sort.SliceStable(choices, func(i, j int) bool { return choices[i].Position < choices[j].Position })
+		for _, c := range choices {
+			n := NormalizeHTML(c.ItemBody)
+			choiceText[c.ID] = n
+			q.Choices = append(q.Choices, n)
+		}
 		q.Kind = KindSingle
 		var ids []string
 		if e.Entry.UserResponseType == "MultipleUuid" {
@@ -246,7 +281,7 @@ func otherQuestionDifferences(pkg, live *Question) []Difference {
 	if pkg.Stem != live.Stem {
 		diffs = append(diffs, Difference{pkg.Number, DiffStem, fmt.Sprintf("package stem %q, live stem %q", pkg.Stem, live.Stem)})
 	}
-	if live.Kind != KindOther {
+	if live.Kind != KindOther || live.Unreadable {
 		diffs = append(diffs, Difference{pkg.Number, DiffType, fmt.Sprintf("package %s, live %s", describeKind(pkg), describeKind(live))})
 	}
 	return diffs
@@ -353,6 +388,9 @@ func sameQuestion(a, b *Question) bool {
 // questions, besides the stem.
 func questionDifferences(pkg, live *Question) []DifferenceKind {
 	var kinds []DifferenceKind
+	if pkg.Kind == KindOther && live.Unreadable {
+		return []DifferenceKind{DiffType}
+	}
 	if pkg.Kind == KindOther && live.Kind == KindOther {
 		// Only the stem is compared (see otherQuestionDifferences).
 		return nil

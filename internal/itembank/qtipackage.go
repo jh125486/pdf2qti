@@ -35,9 +35,13 @@ type Question struct {
 	Number int
 	Kind   QuestionKind
 	// Other names the unsupported type when Kind is KindOther.
-	Other   string
-	Stem    string
-	Choices []string
+	Other string
+	// Unreadable marks a live question of a supported type whose key or choices
+	// came back in a form that could not be read; it is Kind KindOther, but a
+	// difference when paired with a package question of an unsupported type.
+	Unreadable bool
+	Stem       string
+	Choices    []string
 	// Correct holds the correct choices' texts (for true/false, "true" or
 	// "false"), sorted.
 	Correct []string

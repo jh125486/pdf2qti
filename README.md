@@ -536,7 +536,8 @@ and N. At the end it re-opens the quiz and opens each group's editor to confirm 
 the random option and the question count (and that there are exactly as many groups as draws). It
 waits for the Quizzes list to finish loading before checking the title. If it fails after the
 Build click, the error says that the quiz may exist, gives its URL (or "URL unknown"), and lists
-the banks configured and those added but not configured; nothing is ever deleted. Browser flags as for `import-bank`, plus `--timeout` (0 = automatic budget; on expiry the
+the banks configured, those added but not configured, and any bank whose "Add this bank to quiz" click
+may have been sent but whose result could not be read (it may or may not have been added); nothing is ever deleted. Browser flags as for `import-bank`, plus `--timeout` (0 = automatic budget; on expiry the
 quiz may exist with only some groups, so check it before retrying).
 
 ## Quiz Draft Format

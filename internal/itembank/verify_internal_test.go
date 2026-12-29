@@ -63,6 +63,7 @@ func TestChromedpImporterVerifyBank_Table(t *testing.T) { //nolint:gocyclo // ta
 		liveErr   error
 		appendIt  bool
 		timeout   time.Duration
+		expired   bool // the run's limit has passed once the package is read
 		req       func(*VerifyRequest)
 		wantErr   string
 		wantDiffs int
@@ -80,6 +81,7 @@ func TestChromedpImporterVerifyBank_Table(t *testing.T) { //nolint:gocyclo // ta
 		{name: "the import counted another number of items", stem: "x", live: []Question{same}, req: func(r *VerifyRequest) { r.ExpectedQuestions = 2 }, wantErr: "import counts 2 question items but 1 were read"},
 		{name: "the import counted the same number", stem: "Include &lt;stdio.h&gt; first", live: []Question{same}, req: func(r *VerifyRequest) { r.ExpectedQuestions = 1 }},
 		{name: "prose that looks like an unclosed tag is not normalized away", stem: "Include <label> first", live: []Question{{Kind: KindSingle, Stem: "Include first", Choices: []string{"yes", "no"}, Correct: []string{"yes"}}}, wantDiffs: 1, wantText: `package stem "Include <label> first"`},
+		{name: "the limit expires while the package is read: the step is the package, not the browser", stem: "x", timeout: time.Minute, expired: true, wantErr: "while reading the package"},
 		{name: "negative timeout", stem: "x", timeout: -time.Second, wantErr: "must not be negative"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -100,7 +102,13 @@ func TestChromedpImporterVerifyBank_Table(t *testing.T) { //nolint:gocyclo // ta
 				}
 				return liveBank{URL: "https://canvas.example.edu/courses/7/banks/9", ID: "9", Questions: tt.live}, tt.liveErr
 			}}
-			result, err := c.VerifyBank(t.Context(), req)
+			ctx := t.Context()
+			if tt.expired {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+			}
+			result, err := c.VerifyBank(ctx, req)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("VerifyBank() error = %v, want %q", err, tt.wantErr)
