@@ -19,6 +19,8 @@ type CLI struct {
 	Generate    GenerateCmd     `cmd:""                                                              help:"Generate quiz draft from distilled context."`
 	Approve     ApproveCmd      `cmd:""                                                              help:"Convert approved quiz markdown draft to QTI."`
 	ImportBank  ImportBankCmd   `cmd:""                                                              help:"Import QTI ZIP into Canvas New Quizzes Item Bank via browser UI."`
+	VerifyBank  VerifyBankCmd   `cmd:""                                                              help:"Compare a live Canvas Item Bank with its QTI ZIP (read-only)."`
+	CreateQuiz  CreateQuizCmd   `cmd:""                                                              help:"Create one unpublished Canvas New Quiz drawing random questions from several Item Banks."`
 	Validate    ValidateCmd     `cmd:""                                                              help:"Validate quiz markdown draft."`
 	Page        PageCmd         `cmd:""                                                              help:"Render HTML page from distilled context and template."`
 	Slides      SlidesCmd       `cmd:""                                                              help:"Generate proto-deck slide Markdown from distilled context."`

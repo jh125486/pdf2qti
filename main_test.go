@@ -153,7 +153,7 @@ func assertAgenticCommands(t *testing.T, got *agenticHelpDocument) {
 	if got.FormatVersion != 1 || got.CLI.Name != "pdf2qti" {
 		t.Fatalf("unexpected envelope: %+v", got)
 	}
-	wantCommands := []string{"approve", "distill", "generate", "import-bank", "module", "page", "pptx", "publish", "slides", "validate"}
+	wantCommands := []string{"approve", "create-quiz", "distill", "generate", "import-bank", "module", "page", "pptx", "publish", "slides", "validate", "verify-bank"}
 	names := make([]string, 0, len(got.CLI.Commands))
 	for _, command := range got.CLI.Commands {
 		names = append(names, command.Name)
@@ -230,6 +230,26 @@ func assertAgenticMetadata(t *testing.T, got *agenticHelpDocument) {
 		}},
 		{name: "optional source list positional", command: "distill", argument: true, want: agenticHelpValue{
 			Name: "i-ds", Description: "Source IDs to distill.", Type: "[]string",
+			Enum: []string{}, Env: []string{},
+		}},
+		{name: "verify is on by default and negatable", command: "import-bank", want: agenticHelpValue{
+			Name: "verify", Description: "After importing, compare the live bank with the package (question count, type, stem, choices, answer key) and fail on any difference.", Type: "bool",
+			Default: new("true"), Enum: []string{}, Env: []string{},
+		}},
+		{name: "run time limit", command: "verify-bank", want: agenticHelpValue{
+			Name: "timeout", Description: "Limit the whole run (0 = automatic budget).", Type: "time.Duration",
+			Enum: []string{}, Env: []string{},
+		}},
+		{name: "verify-bank required package", command: "verify-bank", want: agenticHelpValue{
+			Name: "package", Description: "QTI ZIP package the bank was imported from.", Type: "path", Required: true,
+			Enum: []string{}, Env: []string{},
+		}},
+		{name: "create-quiz repeatable draw", command: "create-quiz", want: agenticHelpValue{
+			Name: "draw", Description: "Draw N random questions from an existing Item Bank, as \"Exact bank name=N\" (split at the last =). Repeat for each bank, in quiz order.", Type: "[]string", Required: true,
+			Enum: []string{}, Env: []string{},
+		}},
+		{name: "create-quiz run time limit", command: "create-quiz", want: agenticHelpValue{
+			Name: "timeout", Description: "Limit the whole run (0 = automatic budget). On expiry the quiz may exist with only some of its groups: check it in Canvas before retrying.", Type: "time.Duration",
 			Enum: []string{}, Env: []string{},
 		}},
 		{name: "required path flag", command: "import-bank", want: agenticHelpValue{

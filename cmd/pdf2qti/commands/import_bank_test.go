@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jh125486/pdf2qti/internal/itembank"
 )
@@ -370,6 +372,183 @@ func TestInspectQTIPackage_Table(t *testing.T) {
 			}
 			if tt.wantErr == "" && got != tt.want {
 				t.Fatalf("inspectQTIPackage() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestImportBankCmdRun_Timeout(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name        string
+		timeout     time.Duration
+		quizCount   int
+		dryRun      bool
+		wantErr     string
+		wantLimited bool
+	}{
+		{name: "no limit keeps the automatic budget"},
+		{name: "limit reaches the importer", timeout: time.Hour, wantLimited: true},
+		{name: "limit reaches the quiz phases too", timeout: time.Hour, quizCount: 2, wantLimited: true},
+		{name: "negative limit is rejected", timeout: -time.Second, wantErr: "--timeout: timeout must not be negative"},
+		{name: "limit used up by reading the package", timeout: time.Nanosecond, wantErr: "waiting to start the import"},
+		{name: "limit used up by reading the package in a dry run", timeout: time.Nanosecond, dryRun: true, wantErr: "waiting to start the import"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "quiz.zip")
+			writeQTIPackage(t, path, "Bank", 3, "imsmanifest.xml")
+			fake := &fakeItemBankImporter{result: itembank.Result{BankURL: "https://canvas/banks/1", BankID: "1", BankName: "Bank", QuestionCount: 3}}
+			quiz := &fakeRandomQuizCreator{}
+			cmd := &ImportBankCmd{
+				CourseID: "7", BankName: "Bank", Package: path, BaseURL: "https://canvas.example.edu",
+				BrowserURL: "http://127.0.0.1:9222", OnExisting: "append", CreateRandomQuiz: tt.quizCount,
+				Timeout: tt.timeout, DryRun: tt.dryRun, importer: fake, quizCreator: quiz,
+			}
+			err := cmd.Run(t.Context(), &CLI{})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Run() error = %v, want %q", err, tt.wantErr)
+				}
+				if fake.got != nil {
+					t.Fatal("Import() ran despite an invalid or expired --timeout")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			requests := []time.Duration{fake.got.Timeout}
+			if tt.quizCount > 0 {
+				requests = append(requests, quiz.preflightGot.Timeout, quiz.got.Timeout)
+			}
+			for i, got := range requests {
+				if tt.wantLimited && (got <= 0 || got > tt.timeout) {
+					t.Errorf("request %d Timeout = %v, want within (0, %v]", i, got, tt.timeout)
+				}
+				if !tt.wantLimited && got != 0 {
+					t.Errorf("request %d Timeout = %v, want 0", i, got)
+				}
+			}
+		})
+	}
+}
+
+func TestRunBudget_Remaining(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name     string
+		budget   runBudget
+		wantZero bool
+		wantErr  bool
+	}{
+		{name: "no limit", budget: newRunBudget(0), wantZero: true},
+		{name: "time left", budget: newRunBudget(time.Hour)},
+		{name: "used up", budget: runBudget{total: time.Minute, deadline: time.Now().Add(-time.Second)}, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := tt.budget.remaining("the import", noChangeAdvice)
+			if tt.wantErr {
+				var timeout *itembank.TimeoutError
+				if !errors.As(err, &timeout) || !strings.Contains(timeout.Step, "the import") || timeout.Timeout != time.Minute {
+					t.Fatalf("remaining() error = %v, want a TimeoutError naming the phase", err)
+				}
+				return
+			}
+			if err != nil || (got == 0) != tt.wantZero {
+				t.Fatalf("remaining() = %v, %v; want zero=%v", got, err, tt.wantZero)
+			}
+		})
+	}
+}
+
+func TestRunBudget_Report(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name   string
+		budget runBudget
+		err    error
+		want   time.Duration
+	}{
+		{name: "the phase's remaining time becomes the limit the user typed", budget: newRunBudget(10 * time.Minute), err: &itembank.TimeoutError{Timeout: 3 * time.Second, Step: "x", Err: context.DeadlineExceeded}, want: 10 * time.Minute},
+		{name: "wrapped", budget: newRunBudget(10 * time.Minute), err: fmt.Errorf("outer: %w", &itembank.TimeoutError{Timeout: time.Second, Err: context.DeadlineExceeded}), want: 10 * time.Minute},
+		{name: "no limit leaves it alone", budget: newRunBudget(0), err: &itembank.TimeoutError{Timeout: time.Second, Err: context.DeadlineExceeded}, want: time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var te *itembank.TimeoutError
+			if err := tt.budget.report(tt.err); !errors.As(err, &te) || te.Timeout != tt.want {
+				t.Fatalf("report() = %v, want a TimeoutError with limit %v", err, tt.want)
+			}
+		})
+	}
+	if err := newRunBudget(time.Hour).report(nil); err != nil {
+		t.Fatalf("report(nil) = %v", err)
+	}
+	plain := errors.New("plain")
+	if err := newRunBudget(time.Hour).report(plain); !errors.Is(err, plain) {
+		t.Fatalf("report(plain) = %v", err)
+	}
+}
+
+func TestImportBankCmdRun_Verify(t *testing.T) { //nolint:gocyclo // table covers every outcome of the comparison
+	t.Parallel()
+	for _, tt := range []struct {
+		name       string
+		verify     bool
+		onExisting string
+		quizCount  int
+		result     itembank.VerifyResult
+		verifyErr  error
+		wantErr    string
+		wantQuiz   bool
+		wantVerify bool
+	}{
+		{name: "verification off", verify: false},
+		{name: "verified", verify: true, wantVerify: true, result: itembank.VerifyResult{PackageQuestions: 3, LiveQuestions: 3}},
+		{name: "verified in append mode", verify: true, onExisting: "append", wantVerify: true, result: itembank.VerifyResult{PackageQuestions: 3, LiveQuestions: 6}},
+		{name: "differences fail the command", verify: true, wantVerify: true, wantErr: "verification failed", result: itembank.VerifyResult{Differences: []itembank.Difference{{Number: 1, Kind: itembank.DiffStem, Detail: "lost"}}}},
+		{name: "differences name the bank and list them", verify: true, wantVerify: true, wantErr: "package question 1: stem differs", result: itembank.VerifyResult{Differences: []itembank.Difference{{Number: 1, Kind: itembank.DiffStem, Detail: "lost"}}}},
+		{name: "warnings (unverifiable key and choices) do not fail and still allow the quiz", verify: true, quizCount: 2, wantVerify: true, wantQuiz: true, result: itembank.VerifyResult{PackageQuestions: 3, LiveQuestions: 3, Warnings: []string{"question 2 (matching): key/choices not verified"}}},
+		{name: "verifier error", verify: true, wantVerify: true, verifyErr: errors.New("canvas unreachable"), wantErr: "canvas unreachable"},
+		{name: "a bad bank gets no quiz", verify: true, quizCount: 2, wantVerify: true, wantErr: "verification failed", result: itembank.VerifyResult{Differences: []itembank.Difference{{Number: 2, Kind: itembank.DiffMissing, Detail: "gone"}}}},
+		{name: "a good bank gets its quiz", verify: true, quizCount: 2, wantVerify: true, wantQuiz: true, result: itembank.VerifyResult{PackageQuestions: 3, LiveQuestions: 3}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "quiz.zip")
+			writeQTIPackage(t, path, "Bank", 3, "imsmanifest.xml")
+			importer := &fakeItemBankImporter{result: itembank.Result{BankURL: "https://canvas/banks/1", BankID: "1", BankName: "Bank", QuestionCount: 3}}
+			verifier := &fakeVerifier{result: tt.result, err: tt.verifyErr}
+			quiz := &fakeRandomQuizCreator{}
+			cmd := &ImportBankCmd{
+				CourseID: "7", BankName: "Bank", Package: path, BaseURL: "https://canvas.example.edu",
+				BrowserURL: "http://127.0.0.1:9222", OnExisting: tt.onExisting, CreateRandomQuiz: tt.quizCount,
+				Verify: tt.verify, Timeout: time.Hour, importer: importer, quizCreator: quiz, verifier: verifier,
+			}
+			err := cmd.Run(t.Context(), &CLI{})
+			if tt.wantErr == "" && err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("Run() error = %v, want %q", err, tt.wantErr)
+			}
+			if (verifier.got != nil) != tt.wantVerify {
+				t.Fatalf("VerifyBank() called = %v, want %v", verifier.got != nil, tt.wantVerify)
+			}
+			if (quiz.got != nil) != tt.wantQuiz {
+				t.Fatalf("CreateRandomQuiz() called = %v, want %v", quiz.got != nil, tt.wantQuiz)
+			}
+			if verifier.got == nil {
+				return
+			}
+			if verifier.got.BankID != "1" || verifier.got.BankName != "Bank" || verifier.got.Package != path ||
+				verifier.got.Append != (tt.onExisting == "append") || verifier.got.Timeout <= 0 || verifier.got.Timeout > time.Hour {
+				t.Fatalf("VerifyBank() request = %+v", verifier.got)
+			}
+			if tt.wantErr != "" && tt.verifyErr == nil && !strings.Contains(err.Error(), "https://canvas/banks/1") {
+				t.Fatalf("Run() error = %v, want it to say where the bank is", err)
 			}
 		})
 	}

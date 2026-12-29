@@ -202,6 +202,8 @@ Global flags:
 | `page` | Render HTML from a distilled context JSON and an HTML template |
 | `publish` | Render and publish Canvas Learning Objectives / Materials pages |
 | `import-bank` | Import a generated QTI ZIP into a Canvas New Quizzes Item Bank |
+| `verify-bank` | Compare a live Canvas Item Bank with its QTI ZIP (read-only) |
+| `create-quiz` | Create one unpublished New Quiz that draws random questions from several Item Banks |
 
 ### Pipeline overview
 
@@ -468,6 +470,8 @@ Important flags:
 - `--on-existing=fail|append` — fail on existing bank, or append into it
 - `--create-random-quiz=N` — optionally create an unpublished random New Quiz after import
 - `--dry-run` — validate inputs and report the action without changing Canvas
+- `--timeout` — limit the whole run, recovery and polls included (default `0`: automatic budgets, where recovering from a stuck import gets a budget of its own, so the whole run has no single limit); negative values are rejected. Closing the browser cleanly can take up to 5 seconds more when it has stopped answering
+- `--verify` / `--no-verify` — after the import, run the `verify-bank` check against the new bank (default on); a mismatch fails the command before any random quiz is created
 - `--browser-url` — attach to an already-running Chrome remote-debugging session
 - `--chrome-profile-dir` — persisted Chrome profile directory used for the Canvas session
 - `--username` / `--password` or `CANVAS_USERNAME` / `CANVAS_PASSWORD` — login credentials used only if the saved browser session is missing/expired
@@ -479,7 +483,61 @@ Notes:
 - Canvas may rename the imported Item Bank to the QTI assessment title during import; `import-bank`
   renames it back to `--bank-name` before returning
 - `--create-random-quiz=N` rejects values larger than the package's question count
+- When `--timeout` expires, the error names the step that was in progress and says that the bank may
+  exist, empty or only partly filled: check it before retrying
+- Every browser workflow brings its Canvas tab to the front (focus emulation plus `Page.bringToFront`),
+  because Canvas does not load its bank lists in a hidden tab
 - See [`docs/item-bank-import.md`](docs/item-bank-import.md) for the full workflow and operational details
+
+### `verify-bank` — Compare a live Item Bank with its QTI ZIP
+
+```bash
+pdf2qti verify-bank \
+  --course-id 1234567 \
+  --bank-name 'Sample Chapter 1 Quiz' \
+  --package /absolute/path/ch01.zip
+```
+
+Read-only. Opens the bank in Canvas and compares it with the package: question count, question
+type, stem, every choice and the answer key. Questions are matched by normalized stem (duplicate
+stems as a multiset), so Canvas's order does not matter. It exits non-zero and lists every
+difference: the package question number, what exists only in Canvas, what only in the package.
+A package question whose stem has no exact live match is paired with the closest live stem, so
+text Canvas dropped on import (for example a `<stdio.h>` that vanished from a stem) is reported
+with both texts. `import-bank` runs the same check at the end (`--no-verify` turns it off).
+
+Flags are the browser flags of `import-bank` (`--base-url`, `--browser-url`, `--chrome-profile-dir`,
+`--username`, `--password`) plus `--timeout`, and `--on-existing=append` for a bank imported in
+append mode, where questions beyond the package are not differences (every package question must
+still match). Question types other than multiple choice, multiple answer and true/false
+require a matching stem, but their key and choices cannot be read back, so they are
+reported as a warning (`key/choices not verified`), never as a difference.
+
+### `create-quiz` — One quiz drawing from several Item Banks
+
+```bash
+pdf2qti create-quiz \
+  --course-id 1234567 \
+  --title 'Midterm Practice' \
+  --draw 'Chapter 1 Quiz=5' \
+  --draw 'Chapter 2 Quiz=8'
+```
+
+Creates ONE unpublished New Quiz with one group per `--draw`, in the order given; each group draws
+N random questions from the Item Bank with that exact name. `--draw` is repeatable (at least one),
+and the text is split at the last `=`, so a bank name may contain `=` or commas. It rejects a
+repeated bank, N below 1, an empty name, a blank title and a quiz that already has the same title.
+`--dry-run` validates and reports without opening a browser. `import-bank --create-random-quiz=N`
+is the one-bank case of the same builder.
+
+For each bank the command opens the picker, adds the bank, returns to the quiz and edits that
+bank's group (confirming the editor's "Source bank" is the wanted name), then sets random questions
+and N. At the end it re-opens the quiz and opens each group's editor to confirm the saved Source bank,
+the random option and the question count (and that there are exactly as many groups as draws). It
+waits for the Quizzes list to finish loading before checking the title. If it fails after the
+Build click, the error says that the quiz may exist, gives its URL (or "URL unknown"), and lists
+the banks configured and those added but not configured; nothing is ever deleted. Browser flags as for `import-bank`, plus `--timeout` (0 = automatic budget; on expiry the
+quiz may exist with only some groups, so check it before retrying).
 
 ## Quiz Draft Format
 
