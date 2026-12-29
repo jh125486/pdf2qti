@@ -91,7 +91,10 @@ func TestChromedpImporterVerifyBank_Table(t *testing.T) { //nolint:gocyclo // ta
 			if tt.req != nil {
 				tt.req(req)
 			}
-			c := ChromedpImporter{liveBank: func(_ context.Context, got *VerifyRequest, expected int) (liveBank, error) {
+			c := ChromedpImporter{liveBank: func(ctx context.Context, got *VerifyRequest, expected int) (liveBank, error) {
+				if step := stepOf(ctx); step != "starting the browser" {
+					t.Errorf("step while the browser starts = %q", step)
+				}
 				if got.BankID != "9" || got.BankName != "Sample Bank" || expected != 1 {
 					t.Errorf("browser read got request %+v, expected %d", got, expected)
 				}

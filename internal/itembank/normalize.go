@@ -66,6 +66,8 @@ var (
 	preProtector  = strings.NewReplacer("\r\n", preNewline, "\n", preNewline, "\t", preTab, " ", preSpace, "\u00a0", preSpace, "\r", preNewline)
 	charReference = regexp.MustCompile(`&(?:#\d+|#[xX][[:xdigit:]]+|nbsp|Tab|NewLine);`)
 	preRestorer   = strings.NewReplacer(preNewline, "\n", preSpace, " ", preTab, "\t")
+	// The text's end may be followed by closing tags, as in <pre><code>.
+	preTextEnding = regexp.MustCompile("[" + preSpace + preTab + preNewline + "]+((?:</[A-Za-z][A-Za-z0-9]*>)*)$")
 	preLineEnding = regexp.MustCompile("[" + preSpace + preTab + "]+" + preNewline)
 )
 
@@ -83,8 +85,8 @@ func protectPreText(text string) string {
 }
 
 // protectPre marks the whitespace of every <pre> element's text. As in HTML, a
-// line break right after <pre> is not content; spaces at a line's end are
-// invisible and dropped.
+// line break right after <pre> is not content; spaces at a line's end and blank
+// lines at the text's end are invisible and dropped.
 func protectPre(raw string) string {
 	return prePattern.ReplaceAllStringFunc(raw, func(element string) string {
 		parts := prePattern.FindStringSubmatch(element)
@@ -101,7 +103,11 @@ func protectPre(raw string) string {
 			last = loc[1]
 		}
 		b.WriteString(protectPreText(body[last:]))
-		text := preLineEnding.ReplaceAllString(strings.TrimPrefix(b.String(), preNewline), preNewline)
+		text := b.String()
+		if !strings.HasPrefix(body, "<") { // a leading <br> is content
+			text = strings.TrimPrefix(text, preNewline)
+		}
+		text = preTextEnding.ReplaceAllString(preLineEnding.ReplaceAllString(text, preNewline), "$1")
 		return parts[1] + text + parts[3]
 	})
 }

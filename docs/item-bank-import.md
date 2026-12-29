@@ -268,3 +268,5 @@ vanish) and entities are decoded afterwards. The order matters: Canvas is known
 to drop tag-like text such as `<stdio.h>` on import, and decoding first would
 turn `&lt;stdio.h&gt;` into a "tag" that stripping then deletes, hiding the loss.
 Tag-like text that is not a known HTML tag stays in the normalized text.
+Whitespace collapses to single spaces, except inside `<pre>`, where line breaks
+and indentation are compared too.

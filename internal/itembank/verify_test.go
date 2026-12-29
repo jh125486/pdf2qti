@@ -59,6 +59,9 @@ func TestNormalize_Preformatted(t *testing.T) {
 		{name: "br, CRLF and non-breaking spaces", in: "<pre>a<br>b\r\n&nbsp;c</pre>", want: "a\nb\n c"},
 		{name: "whitespace written as character references", in: "<pre>if ready:&#10;&#32;&#x20;run()&NewLine;&Tab;x&#xA;&nbsp;y &#60;b&#62;</pre>", want: "if ready:\n  run()\n\tx\n y <b>"},
 		{name: "first line break and line-end spaces are not content", in: "<pre>\na  \nb</pre>", want: "a\nb"},
+		{name: "blank lines at the end are not content", in: "<pre>a\n</pre>", want: "a"},
+		{name: "blank lines at the end inside code", in: "<pre><code>a\n\n</code></pre>", want: "`a`"},
+		{name: "leading br is content", in: "<pre><br>a</pre>", want: "\na"},
 		{name: "escaped tag text survives", in: "<pre>#include &lt;stdio.h&gt;\nint x;</pre>", want: "#include <stdio.h>\nint x;"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

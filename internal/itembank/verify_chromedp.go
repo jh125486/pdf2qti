@@ -361,6 +361,7 @@ func (c ChromedpImporter) VerifyBank(ctx context.Context, req *VerifyRequest) (r
 	if req.ExpectedQuestions > 0 && len(pkg.Questions) != req.ExpectedQuestions {
 		return VerifyResult{}, fmt.Errorf("package %q: the import counts %d question items but %d were read for verification", req.Package, req.ExpectedQuestions, len(pkg.Questions))
 	}
+	setStep(ctx, "starting the browser")
 	read := c.liveBank
 	if read == nil {
 		read = c.readLiveBank
