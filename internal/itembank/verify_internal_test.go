@@ -31,7 +31,7 @@ func verifyPackage(t *testing.T, stem string) string {
 			`<response_lid ident="r" rcardinality="Single"><render_choice>` +
 			`<response_label ident="c1"><material><mattext>yes</mattext></material></response_label>` +
 			`<response_label ident="c2"><material><mattext>no</mattext></material></response_label>` +
-			`</render_choice></response_lid></presentation><resprocessing><respcondition><conditionvar><varequal respident="r">c1</varequal></conditionvar></respcondition></resprocessing></item></section></assessment></questestinterop>`,
+			`</render_choice></response_lid></presentation><resprocessing><respcondition><conditionvar><varequal respident="r">c1</varequal></conditionvar><setvar action="Set">100</setvar></respcondition></resprocessing></item></section></assessment></questestinterop>`,
 	}
 	for name, body := range files {
 		w, err := zw.Create(name)

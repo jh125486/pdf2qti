@@ -8,6 +8,7 @@ import (
 	"io"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -54,7 +55,10 @@ type qtiXMLItem struct {
 		Stem string `xml:"material>mattext"`
 		Lids []struct {
 			Cardinality string `xml:"rcardinality,attr"`
-			Choices     []struct {
+			// Prompt is the left side of a matching pair; choice questions have
+			// none.
+			Prompt  string `xml:"material>mattext"`
+			Choices []struct {
 				Ident string `xml:"ident,attr"`
 				Text  string `xml:"material>mattext"`
 			} `xml:"render_choice>response_label"`
@@ -62,10 +66,32 @@ type qtiXMLItem struct {
 		Strings []struct{} `xml:"response_str"`
 		Numbers []struct{} `xml:"response_num"`
 	} `xml:"presentation"`
-	Conditions []struct {
-		Equals    []string `xml:"conditionvar>varequal"`
-		AndEquals []string `xml:"conditionvar>and>varequal"`
-	} `xml:"resprocessing>respcondition"`
+	Conditions []qtiCondition `xml:"resprocessing>respcondition"`
+}
+
+// qtiCondition is a <respcondition>: the answers it matches and what they score.
+type qtiCondition struct {
+	Equals    []string `xml:"conditionvar>varequal"`
+	AndEquals []string `xml:"conditionvar>and>varequal"`
+	Scores    []struct {
+		Action string `xml:"action,attr"`
+		Value  string `xml:",chardata"`
+	} `xml:"setvar"`
+}
+
+// scores reports whether the condition awards points. A rule that is not a plain
+// number set or added is refused, because the key could then not be known.
+func (c *qtiCondition) scores() (bool, error) {
+	awards := false
+	for _, s := range c.Scores {
+		value, err := strconv.ParseFloat(strings.TrimSpace(s.Value), 64)
+		action := strings.ToLower(s.Action)
+		if err != nil || (action != "" && action != "set" && action != "add") {
+			return false, fmt.Errorf("unsupported scoring rule %q %q", s.Action, strings.TrimSpace(s.Value))
+		}
+		awards = awards || value > 0
+	}
+	return awards, nil
 }
 
 // ReadPackage reads the questions of a QTI 1.2 ZIP: the single assessment its
@@ -116,7 +142,12 @@ func ReadPackage(path string) (*Package, error) {
 	pkg := &Package{Title: strings.TrimSpace(assessment.Assessment.Title)}
 	for i := range assessment.Assessment.Sections {
 		for _, item := range assessment.Assessment.Sections[i].items() {
-			pkg.Questions = append(pkg.Questions, packageQuestion(len(pkg.Questions)+1, item))
+			number := len(pkg.Questions) + 1
+			q, err := packageQuestion(number, item)
+			if err != nil {
+				return nil, fmt.Errorf("package %q question %d: %w", path, number, err)
+			}
+			pkg.Questions = append(pkg.Questions, q)
 		}
 	}
 	// Every <item> anywhere in the assessment is a question the import counts, so
@@ -237,21 +268,49 @@ func decodeZipXML(files map[string]*zip.File, name string, into any) error {
 	return nil
 }
 
-func packageQuestion(number int, item *qtiXMLItem) Question {
-	q := Question{Number: number, Stem: NormalizePackageHTML(item.Presentation.Stem)}
-	if len(item.Presentation.Lids) != 1 || len(item.Presentation.Strings)+len(item.Presentation.Numbers) > 0 {
-		q.Kind = KindOther
-		switch {
-		case len(item.Presentation.Lids) > 1:
-			q.Other = "matching"
-		case len(item.Presentation.Strings) > 0:
-			q.Other = "short answer or essay"
-		case len(item.Presentation.Numbers) > 0:
-			q.Other = "numeric"
-		default:
-			q.Other = "no answer choices"
+// unsupportedType names a question type verify-bank cannot compare, or returns ""
+// for a question with one set of choices.
+func (item *qtiXMLItem) unsupportedType() string {
+	p := &item.Presentation
+	switch {
+	case len(p.Lids) > 1, len(p.Lids) == 1 && strings.TrimSpace(p.Lids[0].Prompt) != "":
+		return "matching"
+	case len(p.Strings) > 0:
+		return "short answer or essay"
+	case len(p.Numbers) > 0:
+		return "numeric"
+	case len(p.Lids) == 0:
+		return "no answer choices"
+	default:
+		return ""
+	}
+}
+
+// correctIdents returns the choices that some condition awards points for.
+// Feedback and wrong answers worth nothing are not among them.
+func (item *qtiXMLItem) correctIdents() (map[string]bool, error) {
+	correct := map[string]bool{}
+	for i := range item.Conditions {
+		cond := &item.Conditions[i]
+		awards, err := cond.scores()
+		if err != nil {
+			return nil, err
 		}
-		return q
+		if !awards {
+			continue
+		}
+		for _, v := range append(slices.Clone(cond.Equals), cond.AndEquals...) {
+			correct[strings.TrimSpace(v)] = true
+		}
+	}
+	return correct, nil
+}
+
+func packageQuestion(number int, item *qtiXMLItem) (Question, error) {
+	q := Question{Number: number, Stem: NormalizePackageHTML(item.Presentation.Stem)}
+	if other := item.unsupportedType(); other != "" {
+		q.Kind, q.Other = KindOther, other
+		return q, nil
 	}
 	lid := item.Presentation.Lids[0]
 	text := make(map[string]string, len(lid.Choices))
@@ -260,11 +319,9 @@ func packageQuestion(number int, item *qtiXMLItem) Question {
 		text[c.Ident] = n
 		q.Choices = append(q.Choices, n)
 	}
-	wanted := map[string]bool{}
-	for _, cond := range item.Conditions {
-		for _, v := range append(slices.Clone(cond.Equals), cond.AndEquals...) {
-			wanted[strings.TrimSpace(v)] = true
-		}
+	wanted, err := item.correctIdents()
+	if err != nil {
+		return Question{}, err
 	}
 	for _, c := range lid.Choices {
 		if wanted[c.Ident] {
@@ -283,7 +340,7 @@ func packageQuestion(number int, item *qtiXMLItem) Question {
 			q.Correct[i] = strings.ToLower(c)
 		}
 	}
-	return q
+	return q, nil
 }
 
 // isTrueFalseChoices reports whether choices are exactly True and False.

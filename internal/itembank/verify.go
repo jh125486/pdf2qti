@@ -313,15 +313,22 @@ func (p *pairing) pairClosestStem() {
 		score     float64
 	}
 	var candidates []candidate
+	live := make([]*stemProfile, len(p.live))
+	for j := range p.live {
+		if !p.usedLive[j] {
+			live[j] = newStemProfile(p.live[j].Stem)
+		}
+	}
 	for i := range p.pkg {
 		if p.paired[i] >= 0 {
 			continue
 		}
+		stem := newStemProfile(p.pkg[i].Stem)
 		for j := range p.live {
 			if p.usedLive[j] {
 				continue
 			}
-			if score := similarity(p.pkg[i].Stem, p.live[j].Stem); score >= minStemSimilarity {
+			if score := stem.similarity(live[j]); score >= minStemSimilarity {
 				candidates = append(candidates, candidate{i, j, score})
 			}
 		}
@@ -432,28 +439,36 @@ func quoteList(items []string) string {
 	return "[" + strings.Join(quoted, ", ") + "]"
 }
 
-// similarity is the Dice coefficient of the character pairs of a and b (1 for
-// identical text, 0 for none in common).
-func similarity(a, b string) float64 {
-	if a == b {
+// stemProfile is a stem's character pairs, counted once and compared often.
+type stemProfile struct {
+	text   string
+	counts map[[2]rune]int
+	total  int
+}
+
+func newStemProfile(text string) *stemProfile {
+	all := pairs([]rune(text))
+	p := &stemProfile{text: text, counts: make(map[[2]rune]int, len(all)), total: len(all)}
+	for _, pair := range all {
+		p.counts[pair]++
+	}
+	return p
+}
+
+// similarity is the Dice coefficient of the character pairs of the two stems (1
+// for identical text, 0 for none in common).
+func (p *stemProfile) similarity(q *stemProfile) float64 {
+	if p.text == q.text {
 		return 1
 	}
-	pa, pb := pairs([]rune(a)), pairs([]rune(b))
-	if len(pa)+len(pb) == 0 {
+	if p.total+q.total == 0 {
 		return 0
 	}
-	counts := map[[2]rune]int{}
-	for _, p := range pa {
-		counts[p]++
-	}
 	common := 0
-	for _, p := range pb {
-		if counts[p] > 0 {
-			counts[p]--
-			common++
-		}
+	for pair, n := range p.counts {
+		common += min(n, q.counts[pair])
 	}
-	return 2 * float64(common) / float64(len(pa)+len(pb))
+	return 2 * float64(common) / float64(p.total+q.total)
 }
 
 func pairs(r []rune) [][2]rune {

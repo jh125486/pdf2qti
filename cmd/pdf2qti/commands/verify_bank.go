@@ -32,6 +32,7 @@ func (c *VerifyBankCmd) Run(ctx context.Context, _ *CLI) error {
 	if err := itembank.ValidateTimeout(c.Timeout); err != nil {
 		return fmt.Errorf("--timeout: %w", err)
 	}
+	budget := newRunBudget(c.Timeout) // reading the package counts too
 	bankName, err := itembank.NormalizeBankName(c.BankName)
 	if err != nil {
 		return fmt.Errorf("--bank-name: %w", err)
@@ -51,13 +52,17 @@ func (c *VerifyBankCmd) Run(ctx context.Context, _ *CLI) error {
 	if verifier == nil {
 		verifier = itembank.ChromedpImporter{}
 	}
+	timeout, err := budget.remaining("the verification", noChangeAdvice)
+	if err != nil {
+		return err
+	}
 	result, err := verifier.VerifyBank(ctx, &itembank.VerifyRequest{
 		BaseURL: c.BaseURL, BrowserURL: c.BrowserURL, ChromeProfileDir: profileDir,
 		Username: c.Username, Password: c.Password, CourseID: c.CourseID,
-		BankName: bankName, Package: c.Package, Append: c.OnExisting == "append", ExpectedQuestions: packageInfo.ItemCount, Timeout: c.Timeout,
+		BankName: bankName, Package: c.Package, Append: c.OnExisting == "append", ExpectedQuestions: packageInfo.ItemCount, Timeout: timeout,
 	})
 	if err != nil {
-		return err
+		return budget.report(err)
 	}
 	if err := result.Err(); err != nil {
 		return err

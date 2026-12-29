@@ -149,6 +149,8 @@ func TestChromedpImporterCreateQuiz_Table(t *testing.T) { //nolint:gocyclo // ta
 			failAt: 24, wantCalls: 26, wantTotal: 6, wantOpened: []int{0, 1}},
 		{name: "no group has the wanted source bank", draws: []QuizDraw{alpha, beta}, sourceOf: sources("Alpha Bank", "Other Bank"),
 			wantErr: `"Beta Bank" as its Source bank`, wantAdded: []string{"Alpha Bank"}, wantNotConf: []string{"Beta Bank"}, wantURLInEr: true},
+		{name: "the picker does not close after the bank was added", draws: []QuizDraw{alpha, beta}, sourceOf: sources("Alpha Bank", "Beta Bank"),
+			failStep: `return to quiz "Alpha Bank"`, wantErr: "browser failed", wantNotConf: []string{"Alpha Bank"}, wantURLInEr: true},
 		{name: "the URL cannot be read after Build: the quiz may exist, URL unknown", draws: []QuizDraw{alpha}, sourceOf: sources("Alpha Bank"),
 			locationErr: errors.New("location unavailable"), wantErr: "URL unknown", wantURLInEr: true, wantURL: "-"},
 		{name: "the wait after Build fails: the URL is still read", draws: []QuizDraw{alpha}, sourceOf: sources("Alpha Bank"),

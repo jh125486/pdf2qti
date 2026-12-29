@@ -343,6 +343,11 @@ func (c ChromedpImporter) VerifyBank(ctx context.Context, req *VerifyRequest) (r
 		Username: req.Username, Password: req.Password, CourseID: req.CourseID, BankName: name,
 		BankID: req.BankID, Package: req.Package, Append: req.Append, ExpectedQuestions: req.ExpectedQuestions, Timeout: req.Timeout,
 	}
+	ctx, tracker := withStepTracker(ctx)
+	ctx, cancel := withRunTimeout(ctx, req.Timeout)
+	defer cancel()
+	defer func() { err = finishRun(ctx, tracker, req.Timeout, readOnlyTimeoutAdvice, err) }()
+	setStep(ctx, "reading the package")
 	pkg, err := ReadPackage(req.Package)
 	if err != nil {
 		return VerifyResult{}, err
@@ -353,10 +358,6 @@ func (c ChromedpImporter) VerifyBank(ctx context.Context, req *VerifyRequest) (r
 	if req.ExpectedQuestions > 0 && len(pkg.Questions) != req.ExpectedQuestions {
 		return VerifyResult{}, fmt.Errorf("package %q: the import counts %d question items but %d were read for verification", req.Package, req.ExpectedQuestions, len(pkg.Questions))
 	}
-	ctx, tracker := withStepTracker(ctx)
-	ctx, cancel := withRunTimeout(ctx, req.Timeout)
-	defer cancel()
-	defer func() { err = finishRun(ctx, tracker, req.Timeout, readOnlyTimeoutAdvice, err) }()
 	read := c.liveBank
 	if read == nil {
 		read = c.readLiveBank

@@ -57,6 +57,7 @@ func (c *ImportBankCmd) Run(ctx context.Context, _ *CLI) error { //nolint:gocycl
 	if c.CreateRandomQuiz < 0 {
 		return fmt.Errorf("--create-random-quiz must be non-negative: %d", c.CreateRandomQuiz)
 	}
+	budget := newRunBudget(c.Timeout) // reading the package counts too
 	bankName, err := itembank.NormalizeBankName(c.BankName)
 	if err != nil {
 		return fmt.Errorf("--bank-name: %w", err)
@@ -93,7 +94,6 @@ func (c *ImportBankCmd) Run(ctx context.Context, _ *CLI) error { //nolint:gocycl
 	if creator == nil {
 		creator = itembank.ChromedpImporter{}
 	}
-	budget := newRunBudget(c.Timeout)
 	quizRequest := &itembank.QuizRequest{
 		BaseURL: c.BaseURL, BrowserURL: c.BrowserURL, ChromeProfileDir: profileDir,
 		Username: c.Username, Password: c.Password, CourseID: c.CourseID,

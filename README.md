@@ -470,7 +470,7 @@ Important flags:
 - `--on-existing=fail|append` — fail on existing bank, or append into it
 - `--create-random-quiz=N` — optionally create an unpublished random New Quiz after import
 - `--dry-run` — validate inputs and report the action without changing Canvas
-- `--timeout` — limit the whole run, recovery and polls included (default `0`: the automatic budget); negative values are rejected
+- `--timeout` — limit the whole run, recovery and polls included (default `0`: the automatic budget); negative values are rejected. Closing the browser cleanly can take up to 5 seconds more when it has stopped answering
 - `--verify` / `--no-verify` — after the import, run the `verify-bank` check against the new bank (default on); a mismatch fails the command before any random quiz is created
 - `--browser-url` — attach to an already-running Chrome remote-debugging session
 - `--chrome-profile-dir` — persisted Chrome profile directory used for the Canvas session

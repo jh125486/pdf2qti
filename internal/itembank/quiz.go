@@ -146,9 +146,9 @@ const (
 	groupEditSelector = `[data-automation="sdk-edit-question-button"]`
 	// returnToQuizText is the picker's button that closes it.
 	returnToQuizText = "Return to quiz"
-	// groupAppearsStep is the label of the step that ends once a bank's group
-	// is on the quiz; the bank's quoted name follows it.
-	groupAppearsStep = "wait for bank group to appear"
+	// addBankStep is the label of the step that adds a bank to the quiz; once it
+	// is done the bank may be in the quiz, not configured yet.
+	addBankStep = "add Item Bank to quiz"
 )
 
 // groupCountIsJS is true when the quiz has exactly n groups.
@@ -304,8 +304,10 @@ func (b *quizBuild) onStep(label string, done bool) {
 		b.mayExist = true
 	case done && label == buildQuizStep:
 		b.built = true
-	case done && strings.HasPrefix(label, groupAppearsStep):
-		name, err := strconv.Unquote(strings.TrimSpace(strings.TrimPrefix(label, groupAppearsStep)))
+	case done && strings.HasPrefix(label, addBankStep):
+		// Recorded at once: from here on the bank may be in the quiz, even when
+		// a later step (closing the picker, its group appearing) fails.
+		name, err := strconv.Unquote(strings.TrimSpace(strings.TrimPrefix(label, addBankStep)))
 		if err != nil {
 			name = label
 		}
@@ -545,7 +547,7 @@ func (c ChromedpImporter) bankGroupSteps(run chromedpRun, idx int, draw QuizDraw
 		// A CDP click on a disabled button reports success but adds nothing -
 		// one of the root causes of quizzes created with zero content - so wait
 		// for the button to be enabled, then click the same element.
-		{"add Item Bank to quiz" + bank, func(ctx context.Context) error {
+		{addBankStep + bank, func(ctx context.Context) error {
 			if err := runResilient(ctx, run, chromedp.WaitEnabled(chromedp.CSS(addBankButtonSelector))); err != nil {
 				return err
 			}
@@ -570,7 +572,7 @@ func (c ChromedpImporter) bankGroupSteps(run chromedpRun, idx int, draw QuizDraw
 		}},
 		// The group's edit control doesn't render until the panel finishes
 		// settling after the bank is added.
-		{groupAppearsStep + bank, func(ctx context.Context) error {
+		{"wait for bank group to appear" + bank, func(ctx context.Context) error {
 			return runResilient(ctx, run, chromedp.Poll[chromedp.Void](groupCountAtLeastJS(idx+1), chromedp.WithPollingTimeout(30*time.Second)))
 		}},
 		{"edit Item Bank group" + bank, func(ctx context.Context) error { return c.editBankGroup(ctx, run, idx, draw.BankName) }},

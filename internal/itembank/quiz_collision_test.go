@@ -22,7 +22,8 @@ func TestChromedpImporterQuizTitleTaken_Table(t *testing.T) {
 		rowsAt         time.Duration // the rows appear at this time
 		titles         []string
 		neverContainer bool
-		neverEnds      bool // "Loading" never goes
+		neverEnds      bool     // "Loading" never goes
+		firstRows      []string // rows shown until rowsAt
 	}
 	for _, tt := range []struct {
 		name      string
@@ -37,6 +38,8 @@ func TestChromedpImporterQuizTitleTaken_Table(t *testing.T) {
 		{name: "other quizzes only, settled after 1s", title: "Practice Mix", page: page{titles: []string{"Chapter 1 Quiz"}}, wantAfter: time.Second},
 		{name: "list at 4.5s behind Loading", title: "Practice Mix", page: page{shellUntil: 4500 * time.Millisecond, loadingUntil: 4500 * time.Millisecond, rowsAt: 4500 * time.Millisecond, titles: []string{"Chapter 1 Quiz", "Practice Mix"}}, wantTaken: true},
 		{name: "empty shell then a late list without the title", title: "Practice Mix", page: page{shellUntil: 4500 * time.Millisecond, loadingUntil: 4500 * time.Millisecond, rowsAt: 4500 * time.Millisecond, titles: []string{"Chapter 1 Quiz"}}, wantAfter: 5500 * time.Millisecond},
+		{name: "first rows, the title arrives while Loading is still shown", title: "Practice Mix", page: page{firstRows: []string{"Chapter 1 Quiz"}, loadingUntil: 4 * time.Second, rowsAt: 4 * time.Second, titles: []string{"Chapter 1 Quiz", "Practice Mix"}}, wantTaken: true},
+		{name: "rows behind a Loading that never goes", title: "Practice Mix", page: page{neverEnds: true, titles: []string{"Chapter 1 Quiz"}}, wantErr: "did not finish loading"},
 		{name: "a course without quizzes needs 5s of an empty list", title: "Practice Mix", page: page{}, wantAfter: 5 * time.Second},
 		{name: "an empty shell is not an empty course", title: "Practice Mix", page: page{shellUntil: 3 * time.Second, rowsAt: 3 * time.Second, titles: []string{"Practice Mix"}}, wantTaken: true},
 		{name: "never renders", title: "Practice Mix", page: page{neverContainer: true}, wantErr: "did not finish loading"},
@@ -59,6 +62,7 @@ func TestChromedpImporterQuizTitleTaken_Table(t *testing.T) {
 						Container: !tt.page.neverContainer && since >= tt.page.shellUntil,
 						Loading:   tt.page.neverEnds || since < tt.page.loadingUntil,
 					}
+					snap.Titles = tt.page.firstRows
 					if since >= tt.page.rowsAt {
 						snap.Titles = tt.page.titles
 					}

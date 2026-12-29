@@ -220,6 +220,9 @@ func newBrowserContext(ctx context.Context, browserURL, profileDir string) (cont
 		)
 		allocCtx, allocCancel = chromedp.NewExecAllocator(ctx, opts...)
 	}
+	// The cancel waits up to 5s for a browser that has stopped answering. That may
+	// exceed --timeout and is kept on purpose: giving up sooner could leave the tab
+	// or headless Chrome running.
 	browserCtx, browserCancel := chromedp.NewContext(allocCtx)
 	return browserCtx, func() {
 		browserCancel()

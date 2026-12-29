@@ -53,15 +53,60 @@ func htmlTagReplacement(tag string) string {
 	}
 }
 
+// Inside <pre>, spaces and line breaks are content: they pass through the
+// whitespace folding as private-use characters.
+const (
+	preNewline = "\uE000"
+	preSpace   = "\uE001"
+	preTab     = "\uE002"
+)
+
+var (
+	prePattern    = regexp.MustCompile(`(?is)(<pre(?:\s[^<>]*)?>)(.*?)(</pre\s*>)`)
+	preProtector  = strings.NewReplacer("\r\n", preNewline, "\n", preNewline, "\t", preTab, " ", preSpace, "\u00a0", preSpace, "&nbsp;", preSpace, "&#160;", preSpace)
+	preRestorer   = strings.NewReplacer(preNewline, "\n", preSpace, " ", preTab, "\t")
+	preLineEnding = regexp.MustCompile("[" + preSpace + preTab + "]+" + preNewline)
+)
+
+// protectPre marks the whitespace of every <pre> element's text. As in HTML, a
+// line break right after <pre> is not content; spaces at a line's end are
+// invisible and dropped.
+func protectPre(raw string) string {
+	return prePattern.ReplaceAllStringFunc(raw, func(element string) string {
+		parts := prePattern.FindStringSubmatch(element)
+		body := parts[2]
+		var b strings.Builder
+		last := 0
+		for _, loc := range htmlTagPattern.FindAllStringIndex(body, -1) {
+			b.WriteString(preProtector.Replace(body[last:loc[0]]))
+			if tag := body[loc[0]:loc[1]]; !strings.HasPrefix(tag, "<!--") && tagName(body, loc) == "br" {
+				b.WriteString(preNewline)
+			} else {
+				b.WriteString(tag)
+			}
+			last = loc[1]
+		}
+		b.WriteString(preProtector.Replace(body[last:]))
+		text := preLineEnding.ReplaceAllString(strings.TrimPrefix(b.String(), preNewline), preNewline)
+		return parts[1] + text + parts[3]
+	})
+}
+
+// foldText decodes entities, collapses whitespace and restores what protectPre
+// marked.
+func foldText(s string) string {
+	return preRestorer.Replace(strings.Join(strings.Fields(html.UnescapeString(s)), " "))
+}
+
 // NormalizeHTML reduces a stem or a choice, from a QTI package or from Canvas,
 // to comparable text: real tags are stripped first (see htmlTagReplacement) and
 // only then are entities decoded. The order matters: decoding first would turn
 // an escaped &lt;stdio.h&gt; into a tag-like string that stripping then deletes,
 // hiding exactly the loss the comparison exists to find. Whitespace, including
-// non-breaking spaces and newlines, collapses to single spaces.
+// non-breaking spaces and newlines, collapses to single spaces, except inside
+// <pre>, where line breaks and indentation are kept.
 func NormalizeHTML(raw string) string {
-	stripped := htmlTagPattern.ReplaceAllStringFunc(raw, htmlTagReplacement)
-	return strings.Join(strings.Fields(html.UnescapeString(stripped)), " ")
+	return foldText(htmlTagPattern.ReplaceAllStringFunc(protectPre(raw), htmlTagReplacement))
 }
 
 // voidTags have no closing tag.
@@ -73,6 +118,7 @@ var voidTags = setOf("br", "hr", "img")
 // Canvas drops; it is kept as text so that the loss is reported instead of
 // being normalized away on one side only.
 func NormalizePackageHTML(raw string) string {
+	raw = protectPre(raw)
 	locs := htmlTagPattern.FindAllStringIndex(raw, -1)
 	markup := make([]bool, len(locs))
 	var open []int // indexes into locs of open tags still waiting for a close
@@ -111,7 +157,7 @@ func NormalizePackageHTML(raw string) string {
 		last = loc[1]
 	}
 	b.WriteString(raw[last:])
-	return strings.Join(strings.Fields(html.UnescapeString(b.String())), " ")
+	return foldText(b.String())
 }
 
 func tagName(raw string, loc []int) string {

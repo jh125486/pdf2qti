@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -40,6 +41,32 @@ func TestNormalizeHTML_Table(t *testing.T) {
 			t.Parallel()
 			if got := itembank.NormalizeHTML(tt.in); got != tt.want {
 				t.Fatalf("NormalizeHTML(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestNormalize_Preformatted: code keeps its line breaks and indentation on both
+// sides of the comparison, while ordinary text still folds.
+func TestNormalize_Preformatted(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name, in, want string
+	}{
+		{name: "line break and indentation kept", in: "<p>What  does\n this print?</p><pre>if ready:\n    run()</pre>", want: "What does this print? if ready:\n    run()"},
+		{name: "one line differs from two", in: "<pre>if ready: run()</pre>", want: "if ready: run()"},
+		{name: "code inside pre, attribute spaces untouched", in: "<pre class=\"a b\"><code class=\"c d\">x\n\ty</code></pre>", want: "`x\n\ty`"},
+		{name: "br, CRLF and non-breaking spaces", in: "<pre>a<br>b\r\n&nbsp;c</pre>", want: "a\nb\n c"},
+		{name: "first line break and line-end spaces are not content", in: "<pre>\na  \nb</pre>", want: "a\nb"},
+		{name: "escaped tag text survives", in: "<pre>#include &lt;stdio.h&gt;\nint x;</pre>", want: "#include <stdio.h>\nint x;"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := itembank.NormalizeHTML(tt.in); got != tt.want {
+				t.Errorf("NormalizeHTML(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+			if got := itembank.NormalizePackageHTML(tt.in); got != tt.want {
+				t.Errorf("NormalizePackageHTML(%q) = %q, want %q", tt.in, got, tt.want)
 			}
 		})
 	}
@@ -89,7 +116,7 @@ func qtiItem(ident, stem, cardinality string, choices []string, correct ...int) 
 	if wrap {
 		b.WriteString("</and>")
 	}
-	b.WriteString(`</conditionvar></respcondition></resprocessing></item>`)
+	b.WriteString(`</conditionvar><setvar action="Set" varname="SCORE">100</setvar></respcondition></resprocessing></item>`)
 	return b.String()
 }
 
@@ -154,6 +181,55 @@ func TestReadPackage_Table(t *testing.T) {
 		if _, err := itembank.ReadPackage(path); err == nil {
 			t.Errorf("%s: ReadPackage() error = nil", name)
 		}
+	}
+}
+
+// TestReadPackage_Scoring: only a condition that awards points marks a correct
+// choice, and a rule that cannot be read is refused.
+func TestReadPackage_Scoring(t *testing.T) {
+	t.Parallel()
+	base := qtiItem("q1", "Pick one", "Single", []string{"A", "B"}, 0)
+	extra := func(setvar string) string {
+		return strings.Replace(base, "<resprocessing>", `<resprocessing><respcondition><conditionvar><varequal respident="q1_resp">q1_c2</varequal></conditionvar>`+setvar+`</respcondition>`, 1)
+	}
+	for _, tt := range []struct {
+		name, item, wantErr string
+	}{
+		{name: "wrong answer scored zero", item: extra(`<setvar action="Set">0</setvar>`)},
+		{name: "feedback only", item: extra("")},
+		{name: "unsupported action", item: extra(`<setvar action="Multiply">2</setvar>`), wantErr: "question 1: unsupported scoring rule"},
+		{name: "unreadable value", item: extra(`<setvar action="Set">many</setvar>`), wantErr: "unsupported scoring rule"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			pkg, err := itembank.ReadPackage(writePackage(t, tt.item))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("ReadPackage() error = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := pkg.Questions[0].Correct; !slices.Equal(got, []string{"A"}) {
+				t.Fatalf("Correct = %q, want only A", got)
+			}
+		})
+	}
+}
+
+// TestReadPackage_OnePairMatching: a matching question with a single pair has
+// one response, like a choice question; its prompt tells them apart.
+func TestReadPackage_OnePairMatching(t *testing.T) {
+	t.Parallel()
+	item := strings.Replace(qtiItem("q1", "Match", "Single", []string{"Right"}, 0), "<render_choice>", `<material><mattext>Left</mattext></material><render_choice>`, 1)
+	pkg, err := itembank.ReadPackage(writePackage(t, item))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q := pkg.Questions[0]; q.Kind != itembank.KindOther || q.Other != "matching" {
+		t.Fatalf("question = %+v, want a matching question", q)
 	}
 }
 

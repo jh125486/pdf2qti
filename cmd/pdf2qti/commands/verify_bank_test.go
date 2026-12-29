@@ -79,8 +79,12 @@ func TestVerifyBankCmdRun_Table(t *testing.T) { //nolint:gocyclo // table covers
 				return
 			}
 			if fake.got.CourseID != "7" || fake.got.BankName != bankName || fake.got.Package != path || fake.got.BankID != "" ||
-				fake.got.BrowserURL != "http://127.0.0.1:9222" || fake.got.Append != (tt.onExisting == "append") || fake.got.Timeout != tt.timeout {
+				fake.got.BrowserURL != "http://127.0.0.1:9222" || fake.got.Append != (tt.onExisting == "append") {
 				t.Fatalf("VerifyBank() request = %+v", fake.got)
+			}
+			// Reading the package uses up a little of the limit.
+			if used := tt.timeout - fake.got.Timeout; used < 0 || used > 10*time.Second || (tt.timeout == 0) != (fake.got.Timeout == 0) {
+				t.Fatalf("VerifyBank() timeout = %v, want just under %v", fake.got.Timeout, tt.timeout)
 			}
 		})
 	}

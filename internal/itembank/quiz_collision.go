@@ -60,9 +60,9 @@ func (c ChromedpImporter) readQuizList(ctx context.Context, run chromedpRun) (qu
 
 // quizTitleTaken reports whether a quiz called title is on the Quizzes page. A
 // page that renders its list late must not be read too early, so a list counts
-// as settled only on positive evidence: at least one quiz row whose titles stay
-// the same for 1s, or, for a course without quizzes, the list container
-// rendered with no rows and no visible "Loading" text for 5s. It fails if
+// as settled only on positive evidence and while no "Loading" text is visible: at
+// least one quiz row whose titles stay the same for 1s, or, for a course without
+// quizzes, the list container rendered with no rows for 5s. It fails if
 // neither happens in 30s. A match is definitive at once. Titles are compared
 // with whitespace folded on both sides.
 func (c ChromedpImporter) quizTitleTaken(ctx context.Context, run chromedpRun, title string) (bool, error) { //nolint:gocyclo,gocritic // a polling state machine; ChromedpImporter is passed by value throughout this file
@@ -82,7 +82,7 @@ func (c ChromedpImporter) quizTitleTaken(ctx context.Context, run chromedpRun, t
 				return true, nil
 			}
 		}
-		if have && slices.Equal(snap.Titles, last) && (len(snap.Titles) > 0 || (snap.Container && !snap.Loading)) {
+		if have && slices.Equal(snap.Titles, last) && !snap.Loading && (len(snap.Titles) > 0 || snap.Container) {
 			same++
 		} else {
 			same = 0
