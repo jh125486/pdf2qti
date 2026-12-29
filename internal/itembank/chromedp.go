@@ -10,6 +10,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/emulation"
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/kb"
 	"github.com/chromedp/chromedp/remote"
@@ -41,13 +44,21 @@ type ChromedpImporter struct {
 	quizLocation      func(context.Context) (string, error)
 	quizExists        func(context.Context, string) (bool, error)
 	loginPageDetected func(context.Context) (bool, error)
-	submitLogin       func(context.Context, string, string) error
+	// liveBank replaces the browser read of VerifyBank (tests).
+	liveBank    func(context.Context, *VerifyRequest, int) (liveBank, error)
+	submitLogin func(context.Context, string, string) error
 	// evalBool overrides evaluateBool's default evaluateInto(js, &ok)
 	// path. Production leaves this nil; tests set it because the mocked
 	// `run` field never populates out-parameters passed to chromedp actions,
 	// so any check that reads a boolean result must go through this hook to
 	// be observable under test (same reasoning as quizExists/quizLocation).
 	evalBool func(context.Context, string) (bool, error)
+	// groupState, when set, replaces reading a quiz group's editor in the
+	// browser (tests).
+	groupState func(context.Context, int) (groupState, error)
+	// quizList, when set, replaces reading the Quizzes page in the browser
+	// (tests).
+	quizList func(context.Context) (quizListSnapshot, error)
 }
 
 type chromedpRun func(context.Context, ...chromedp.Action[chromedp.Void]) error
@@ -223,6 +234,7 @@ func newBrowserContext(ctx context.Context, browserURL, profileDir string) (cont
 // a no-op once the profile's session is valid, so most invocations pay only
 // the cost of the initial navigate+check.
 func (c ChromedpImporter) ensureSession(ctx context.Context, run chromedpRun, base, username, password string) error { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
+	setStep(ctx, "opening Canvas and checking the login")
 	if err := run(ctx, chromedp.Navigate(base), chromedp.WaitReady(chromedp.CSS("body")), chromedp.Sleep(time.Second)); err != nil {
 		return fmt.Errorf("open Canvas: %w", err)
 	}
@@ -265,14 +277,58 @@ func (c ChromedpImporter) ensureSession(ctx context.Context, run chromedpRun, ba
 	return nil
 }
 
+// focusSession makes the Canvas tab count as visible and focused. Canvas does
+// not load its bank lists in a hidden or background tab (observed: the picker
+// stayed empty until the tab was brought to the front), so every browser
+// workflow starts with it.
+func focusSession(ctx context.Context, t *chromedp.Target) (chromedp.Void, error) {
+	if _, err := cdp.Call(ctx, t, emulation.SetFocusEmulationEnabled, emulation.SetFocusEmulationEnabledParams{Enabled: true}); err != nil {
+		return chromedp.Void{}, fmt.Errorf("enable focus emulation: %w", err)
+	}
+	if _, err := cdp.Call(ctx, t, page.BringToFront, cdp.Empty{}); err != nil {
+		return chromedp.Void{}, fmt.Errorf("bring the tab to the front: %w", err)
+	}
+	return chromedp.Void{}, nil
+}
+
+// startSession is the one place a browser workflow prepares its tab, before the
+// first navigation: it emulates focus and brings the tab to the front (see
+// focusSession). The login check that follows is ensureSession's job.
+func startSession(ctx context.Context, run chromedpRun) error {
+	if err := run(ctx, focusSession); err != nil {
+		return fmt.Errorf("prepare the Canvas tab: %w", err)
+	}
+	return nil
+}
+
 // Import drives Canvas's browser UI to create or append to req's Item Bank
 // and upload req.Package into it, recovering from a UI/CDP timeout by
 // re-checking Canvas for actual content before failing (see
 // docs/item-bank-import-flake.md) rather than always erroring out.
-func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, error) { //nolint:gocyclo,gocritic // browser UI state machine; ChromedpImporter passed by value throughout this file
+func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, error) { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
 	if req == nil {
 		return Result{}, fmt.Errorf("item bank import request is required")
 	}
+	if err := ValidateTimeout(req.Timeout); err != nil {
+		return Result{}, err
+	}
+	ctx, tracker := withStepTracker(ctx)
+	ctx, cancel := withRunTimeout(ctx, req.Timeout)
+	defer cancel()
+	result, err := c.importBank(ctx, req)
+	return result, finishRun(ctx, tracker, req.Timeout, importTimeoutAdvice, err)
+}
+
+// importBudget is the budget of one working context of Import: the explicit
+// time limit when there is one, otherwise the automatic budget.
+func importBudget(req *Request) time.Duration {
+	if req.Timeout > 0 {
+		return req.Timeout
+	}
+	return importTimeout(req.ExpectedItemCount)
+}
+
+func (c ChromedpImporter) importBank(ctx context.Context, req *Request) (Result, error) { //nolint:gocyclo,gocritic // browser UI state machine; ChromedpImporter passed by value throughout this file
 	// Names are matched against the list's rendered text, which collapses
 	// whitespace: trim BankName (rejecting runs a row could never match) and
 	// collapse ExpectedBankName (the package title) the same way as the title
@@ -300,11 +356,14 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 	// expiring, is already a dead context that can't navigate or evaluate
 	// anything.
 	sessionCtx := browser
-	browser, workCancel := context.WithTimeout(browser, importTimeout(req.ExpectedItemCount))
+	browser, workCancel := context.WithTimeout(browser, importBudget(req))
 	defer workCancel()
 	run := c.run
 	if run == nil {
 		run = chromedp.Do
+	}
+	if err := startSession(browser, run); err != nil {
+		return Result{}, err
 	}
 	if req.BrowserURL == "" {
 		if err := c.ensureSession(browser, run, req.BaseURL, req.Username, req.Password); err != nil {
@@ -321,6 +380,7 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 	// count, open-bank click) sees the bank wherever it would have paginated
 	// to. The search appends to the navigation's run call, rather than
 	// being its own call, to keep Import()'s run-call sequence unchanged.
+	setStep(browser, "opening the Banks list and searching for the bank")
 	if err := run(browser, chromedp.Navigate(base.String()), chromedp.WaitReady(chromedp.CSS("body")), bankSearchTasks(req.BankName)); err != nil {
 		return Result{}, fmt.Errorf("open Item Banks: %w", err)
 	}
@@ -383,6 +443,7 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 		// with no retry, which is exactly the "dialog never opens" headless
 		// flake docs/item-bank-import-flake.md couldn't explain. Poll for
 		// up to 15s instead of clicking once.
+		setStep(browser, "creating the Item Bank")
 		opened, err := c.evaluatePollBool(browser, run, clickTextJS(buttonOrLinkTags, "Create Bank", false), 15*time.Second)
 		if err != nil {
 			return Result{}, fmt.Errorf("open create bank dialog: %w", err)
@@ -453,6 +514,7 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 		// Search again after the fresh navigation (which discards the earlier
 		// filter): the new bank can sort onto a later list page, so the
 		// visibility check below must read the search results, not page 1.
+		setStep(browser, "checking that the created bank is listed")
 		if err := run(browser, chromedp.Navigate(base.String()), chromedp.WaitReady(chromedp.CSS("body")), bankSearchTasks(req.BankName)); err != nil {
 			return Result{}, fmt.Errorf("return to Item Banks: %w", err)
 		}
@@ -515,6 +577,7 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 	// rendered cards there undercounts any bank with more than 50 questions
 	// (see bankListQuestionCountJS). The list page is still the loaded
 	// document at this point.
+	setStep(browser, "reading the bank's current question count")
 	baselineItemCount := 0
 	if found {
 		baselineItemCount = -1
@@ -551,6 +614,7 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 	// Polled, not one-shot: the list may re-render (e.g. the search results
 	// replacing the first page) between the checks above and this click, and
 	// clickBankRowJS only clicks, and so stops the poll, once the row exists.
+	setStep(browser, "opening the bank")
 	opened, err := c.evaluatePollBool(browser, run, clickBankRowJS(req.BankName, ""), 15*time.Second)
 	if err != nil {
 		return Result{}, fmt.Errorf("open Item Bank %q: %w", req.BankName, err)
@@ -594,6 +658,7 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 	if !menuItemClicked {
 		return Result{}, fmt.Errorf("open import dialog: menu item not found")
 	}
+	setStep(browser, "uploading the package")
 	var stage string
 	var stageErr error
 	if err := run(browser, chromedp.SetUploadFiles(chromedp.CSS("input[type=file]"), []string{req.Package})); err != nil {
@@ -622,6 +687,7 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 		}
 	}
 	if stageErr == nil {
+		setStep(browser, "waiting for Canvas to finish the import")
 		if err := run(browser, chromedp.Poll[chromedp.Void](`document.body.innerText.includes('has imported successfully!')`, chromedp.WithPollingTimeout(60*time.Second))); err != nil {
 			stage, stageErr = waitImportCompleteStep, err
 		}
@@ -635,6 +701,9 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 		// content before giving up: recovering here also avoids leaving behind
 		// the stray, empty Item Bank a bare error would (the "Create Bank" step
 		// above already committed server-side by this point).
+		if isTimeoutLike(stageErr) {
+			setStep(browser, "checking whether the import completed after \""+stage+"\" timed out")
+		}
 		if !isTimeoutLike(stageErr) || !c.recoverStuckImport(sessionCtx, run, base.String(), req.BankName, req.ExpectedBankName, baselineItemCount, importBankID) {
 			return Result{}, fmt.Errorf("%s: %w", stage, stageErr)
 		}
@@ -642,9 +711,10 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 		// which case browser is now a dead context — every remaining step
 		// below must run against a fresh bounded child of sessionCtx instead.
 		workCancel()
-		browser, workCancel = context.WithTimeout(sessionCtx, importTimeout(req.ExpectedItemCount))
+		browser, workCancel = context.WithTimeout(sessionCtx, importBudget(req))
 		defer workCancel()
 	}
+	setStep(browser, "checking the imported bank's title and renaming it")
 	bankTitle := req.BankName
 	if req.ExpectedBankName != "" {
 		var titleErr error
@@ -708,6 +778,7 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 			bankTitle = req.BankName
 		}
 	}
+	setStep(browser, "counting the imported questions")
 	itemCount := 0
 	if req.ExpectedItemCount > 0 {
 		// req.ExpectedItemCount is the package's own item count. For a fresh
@@ -748,7 +819,7 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 			// use here, so don't cancel it early — just let it expire on its
 			// own schedule via its already-deferred cancel once the function
 			// returns; briefly holding two live timeout contexts is harmless.
-			browser, workCancel = context.WithTimeout(sessionCtx, importTimeout(req.ExpectedItemCount))
+			browser, workCancel = context.WithTimeout(sessionCtx, importBudget(req))
 			defer workCancel()
 		}
 		if countErr != nil {
@@ -758,6 +829,7 @@ func (c ChromedpImporter) Import(ctx context.Context, req *Request) (Result, err
 			return Result{}, fmt.Errorf("imported Item Bank question count = %d, want %d", itemCount, expectedTotal)
 		}
 	}
+	setStep(browser, "reading the bank's URL")
 	location, locationErr := c.readLocation(browser, run)
 	if locationErr != nil {
 		return Result{}, fmt.Errorf("read Item Bank URL: %w", locationErr)
@@ -782,334 +854,6 @@ func (c ChromedpImporter) readLocation(ctx context.Context, run chromedpRun) (st
 	var location string
 	err := run(ctx, capture(chromedp.Location(), &location))
 	return location, err
-}
-
-// PreflightRandomQuiz checks that the derived quiz title is available before
-// Item Bank import mutates Canvas.
-func (c ChromedpImporter) PreflightRandomQuiz(ctx context.Context, req *QuizRequest) error { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
-	if err := validateQuizRequest(req, false); err != nil {
-		return err
-	}
-	base, err := canvasURL(req.BaseURL, req.CourseID, "/quizzes")
-	if err != nil {
-		return err
-	}
-	browser, cancel, err := newBrowserContext(ctx, req.BrowserURL, req.ChromeProfileDir)
-	if err != nil {
-		return err
-	}
-	defer cancel()
-	browser, workCancel := context.WithTimeout(browser, 90*time.Second)
-	defer workCancel()
-	run := c.run
-	if run == nil {
-		run = chromedp.Do
-	}
-	if req.BrowserURL == "" {
-		if err := c.ensureSession(browser, run, req.BaseURL, req.Username, req.Password); err != nil {
-			return err
-		}
-	}
-	if err := run(browser, chromedp.Navigate(base), chromedp.WaitReady(chromedp.CSS("body")), chromedp.Sleep(time.Second)); err != nil {
-		return fmt.Errorf("open Quizzes: %w", err)
-	}
-	return c.checkQuizCollision(browser, run, QuizTitle(req.BankName))
-}
-
-// CreateRandomQuiz drives Canvas's New Quizzes builder. Canvas does not expose
-// creation of Item Bank-backed quiz groups through its public API, so this
-// intentionally uses only visible UI controls in an authenticated browser.
-func (c ChromedpImporter) CreateRandomQuiz(ctx context.Context, req *QuizRequest) (QuizResult, error) { //nolint:gocyclo,gocritic // browser UI state machine; ChromedpImporter passed by value throughout this file
-	if err := validateQuizRequest(req, true); err != nil {
-		return QuizResult{}, err
-	}
-	base, err := canvasURL(req.BaseURL, req.CourseID, "/quizzes")
-	if err != nil {
-		return QuizResult{}, err
-	}
-	browser, cancel, err := newBrowserContext(ctx, req.BrowserURL, req.ChromeProfileDir)
-	if err != nil {
-		return QuizResult{}, err
-	}
-	defer cancel()
-	// 180s was too tight once persistence confirmation (re-navigate + two
-	// polls, up to 3 attempts) was added after the in-page checks below.
-	//
-	// Re-checked against this diff's inner poll budgets (all run against this
-	// same budget-bound browser context, ensureSession included — it costs up
-	// to ~23s on a cold login: 2 settle Sleeps + a 20s loginSucceededJS poll):
-	// ensureSession (~23s) + "wait for quiz setup" (10s) + "wait for Item Bank
-	// action" (30s) + "select Item Bank"'s poll (15s) + "wait for bank group
-	// to appear" (30s) + "verify random group" (10s) = ~118s of steady-state
-	// poll time, plus confirmQuizPersisted's worst case of 3 retry attempts at
-	// two ~2s settles + a 20s bankGroupPresent poll + a 10s randomGroup poll
-	// each (~34s/attempt, ~102s for 3), plus this function's own handful of
-	// 1-2s settle Sleep()s between steps (~7s) — roughly 118+102+7 ~= 227s
-	// worst case. 300s leaves real headroom (~70s) above that; the previous
-	// 240s left only ~13s once ensureSession and the corrected
-	// confirmQuizPersisted math are actually counted.
-	//
-	// The picker selection (selectPickerBank) replaces the old 15s poll with
-	// at most ~83s (10s search box, 3 typing attempts of 5s+6s, 10s for the
-	// typed value, 30s for the filter to complete; typically 2-3s), so the
-	// 227s worst case above becomes ~295s and the budget stays 360s.
-	browser, workCancel := context.WithTimeout(browser, 360*time.Second)
-	defer workCancel()
-	run := c.run
-	if run == nil {
-		run = chromedp.Do
-	}
-	if req.BrowserURL == "" {
-		if err := c.ensureSession(browser, run, req.BaseURL, req.Username, req.Password); err != nil {
-			return QuizResult{}, err
-		}
-	}
-
-	quizTitle := QuizTitle(req.BankName)
-	if err := run(browser, chromedp.Navigate(base), chromedp.WaitReady(chromedp.CSS("body")), chromedp.Sleep(time.Second)); err != nil {
-		return QuizResult{}, fmt.Errorf("open Quizzes: %w", err)
-	}
-	if err := c.checkQuizCollision(browser, run, quizTitle); err != nil {
-		return QuizResult{}, err
-	}
-	steps := []struct {
-		label string
-		do    func(context.Context) error
-	}{
-		// The visible "+" is a separate icon, not part of the button's
-		// textContent (recorded live: the actual text is "Quiz/Survey"). Routes
-		// through evaluateBool (rather than a bare chromedp.Evaluate(..., nil))
-		// so a click that silently misses errors out here instead of running
-		// on into steps that assume the quiz builder actually opened.
-		{"open quiz creator", func(ctx context.Context) error {
-			ok, err := c.evaluateBool(ctx, run, clickTextInsensitiveJS("Quiz/Survey"))
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf(`"Quiz/Survey" control not found`)
-			}
-			return nil
-		}},
-		// Clicking navigates to the quiz builder; evaluating JS in the same
-		// instant the execution context is torn down for that navigation
-		// intermittently fails with a CDP "context not found" error.
-		// runResilient retries exactly that error and the poll below only
-		// succeeds on the new document (same race as the Canvas login submit
-		// in ensureSession), so no fixed settle delay is needed.
-		{"wait for quiz setup", func(ctx context.Context) error {
-			return runResilient(ctx, run, chromedp.Poll[chromedp.Void](quizSetupReadyJS, chromedp.WithPollingTimeout(10*time.Second)))
-		}},
-		// selectNewQuizEngineJS reports one of three outcomes rather than a
-		// plain boolean: Canvas doesn't always prompt for an engine choice
-		// (only some courses/quizzes hit this dialog), so "no_dialog" is
-		// expected and not an error — but "radio clicked, no submit button
-		// found" (clicked_no_submit) leaves the dialog in a half-interacted
-		// state and must be a clear error here, not silently tolerated the
-		// same way "no dialog" is (see interpretEngineChoiceResult's doc
-		// comment for why: the failure mode this whole diff exists to
-		// eliminate elsewhere — a silently missed click letting execution
-		// fall into an unbounded downstream wait — was still possible here
-		// otherwise).
-		{"select New Quizzes if prompted", func(ctx context.Context) error {
-			var outcome string
-			if err := runResilient(ctx, run, evaluateInto(selectNewQuizEngineJS, &outcome)); err != nil {
-				return err
-			}
-			return interpretEngineChoiceResult(outcome)
-		}},
-		{"wait for quiz title", func(ctx context.Context) error {
-			return runResilient(ctx, run, chromedp.WaitVisible(chromedp.CSS(quizTitleSelector)))
-		}},
-		{"set quiz title", func(ctx context.Context) error {
-			return runResilient(ctx, run, chromedp.SetValue(chromedp.CSS(quizTitleSelector), quizTitle))
-		}},
-		{buildQuizStep, func(ctx context.Context) error {
-			ok, err := c.evaluateBool(ctx, run, clickTextInsensitiveJS("Build"))
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf(`"Build" control not found`)
-			}
-			return nil
-		}},
-		// Same navigation race as above: "Build" navigates to the quiz's
-		// build page, and the next step's poll is the settle condition.
-		{"wait for Item Bank action", func(ctx context.Context) error {
-			return runResilient(ctx, run, chromedp.Poll[chromedp.Void](addFromBankReadyJS, chromedp.WithPollingTimeout(30*time.Second)))
-		}},
-		{"open Item Bank picker", func(ctx context.Context) error {
-			ok, err := c.evaluateBool(ctx, run, clickTextInsensitiveJS("Add from item bank"))
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf(`"Add from item bank" control not found`)
-			}
-			return nil
-		}},
-		{"select Item Bank", func(ctx context.Context) error {
-			// Wait for the picker dialog itself to render before searching it
-			// for the bank entry — nothing previously waited between opening
-			// the picker and clicking inside it.
-			if err := runResilient(ctx, run, chromedp.WaitVisible(chromedp.CSS(pickerDialogSelector))); err != nil {
-				return err
-			}
-			// The picker lists banks 50 per page, so the bank is found by
-			// searching, never by reading only what rendered first; see
-			// selectPickerBank.
-			return c.selectPickerBank(ctx, run, strings.TrimSpace(req.BankName))
-		}},
-		// Mirrors the Import-button pattern above: wait for the button to
-		// actually become enabled before clicking it, and click the exact same
-		// node the wait matched (via clickXPathJS on textXPathInsensitive's
-		// XPath) rather than a separately-derived JS matcher, for the same
-		// reason as the Import-button fix in Import(). A CDP click on a
-		// disabled button reports success but adds nothing — this is one of
-		// the root causes of quizzes being created with zero content.
-		{"add Item Bank to quiz", func(ctx context.Context) error {
-			// WaitEnabled still uses a real hit-test-free chromedp check (it
-			// only polls a DOM property, never clicks); only the click itself
-			// switches to JS dispatch, for the same InstUI hit-test-miss
-			// reason as the create-bank checkbox in Import().
-			addBankXPath := textXPathInsensitive("Add this bank to quiz")
-			if err := runResilient(ctx, run, chromedp.WaitEnabled(chromedp.Search(addBankXPath))); err != nil {
-				return err
-			}
-			ok, err := c.evaluateBool(ctx, run, clickXPathJS(addBankXPath))
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf(`"Add this bank to quiz" button not found`)
-			}
-			return nil
-		}},
-		// The bank group's edit control doesn't render until the panel
-		// finishes settling after the bank is added; the next step polls for
-		// exactly that control.
-		{"wait for bank group to appear", func(ctx context.Context) error {
-			return runResilient(ctx, run, chromedp.Poll[chromedp.Void](bankGroupPresentJS, chromedp.WithPollingTimeout(30*time.Second)))
-		}},
-		{"edit Item Bank group", func(ctx context.Context) error {
-			ok, err := c.evaluateBool(ctx, run, clickEditBankGroupJS)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf(`the per-group "Edit Bank containing questions..." control was not found`)
-			}
-			return nil
-		}},
-		{"wait for edit panel", func(ctx context.Context) error {
-			return runResilient(ctx, run, chromedp.Poll[chromedp.Void](radioLabelPresentJS("Randomly select questions"), chromedp.WithPollingTimeout(10*time.Second)))
-		}},
-		{"enable random questions", func(ctx context.Context) error {
-			ok, err := c.evaluateBool(ctx, run, clickRadioLabelJS("Randomly select questions"))
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf(`the "Randomly select questions" option was not found`)
-			}
-			return nil
-		}},
-		// The "Number of questions" field only exists after the radio above
-		// switches the panel into random-selection mode, so poll for it.
-		{"locate question count field", func(ctx context.Context) error {
-			ok, err := c.evaluatePollBool(ctx, run, markQuestionCountInputJS(), 10*time.Second)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf(`the "Number of questions" field was not found`)
-			}
-			return nil
-		}},
-		{"set question count", func(ctx context.Context) error {
-			return runResilient(ctx, run, chromedp.Steps(
-				// Deliberately left as chromedp.Click, not JS dispatch: the
-				// following SendKeys needs real keyboard focus on this InstUI
-				// NumberInput, which a JS .click() doesn't reliably give it.
-				// Do not "fix" this into clickJS/evaluateBool without checking
-				// that focus still works for the SendKeys below.
-				chromedp.Click(chromedp.CSS(questionCountSelector)),
-				chromedp.SendKeys(chromedp.CSS(questionCountSelector), fmt.Sprintf("%d", req.QuestionCount)),
-			))
-		}},
-		{"save Item Bank group", func(ctx context.Context) error {
-			ok, err := c.evaluateBool(ctx, run, clickTextInsensitiveJS("Done"))
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf(`"Done" control not found`)
-			}
-			return nil
-		}},
-		{"verify random group", func(ctx context.Context) error {
-			return runResilient(ctx, run, chromedp.Poll[chromedp.Void](randomGroupJS(req.BankName, req.QuestionCount), chromedp.WithPollingTimeout(10*time.Second)))
-		}},
-	}
-	for _, step := range steps {
-		if err := step.do(browser); err != nil {
-			return QuizResult{}, fmt.Errorf("%s: %w", step.label, err)
-		}
-	}
-	var quizURL string
-	var locationErr error
-	if c.quizLocation != nil {
-		quizURL, locationErr = c.quizLocation(browser)
-	} else {
-		locationErr = run(browser, capture(chromedp.Location(), &quizURL))
-	}
-	if locationErr != nil {
-		return QuizResult{}, fmt.Errorf("read quiz URL: %w", locationErr)
-	}
-	if strings.TrimSpace(quizURL) == "" {
-		return QuizResult{}, fmt.Errorf("quiz URL is empty after creation; cannot confirm it was persisted")
-	}
-	// The in-page "verify random group" poll above can be satisfied by
-	// Canvas's optimistic UI before its backend autosave has actually
-	// persisted the Item Bank group — this is exactly what produced a quiz
-	// that reported success, had a valid URL, and contained zero questions.
-	// Re-navigate fresh (not Reload) and re-check from scratch before
-	// reporting success.
-	if err := c.confirmQuizPersisted(browser, run, quizURL, req.BankName, req.QuestionCount); err != nil {
-		return QuizResult{}, err
-	}
-	return QuizResult{QuizURL: quizURL, Title: quizTitle, QuestionCount: req.QuestionCount}, nil
-}
-
-// confirmQuizPersisted re-navigates to the just-created quiz (a real
-// Navigate, not Reload — a reload can be served from bfcache/client-side
-// router state and so wouldn't disprove the optimistic-UI theory) and
-// re-checks, from that fresh document, that the Item Bank random-selection
-// group is actually present. It retries a few times since Canvas's autosave
-// can lag slightly behind the UI action that triggered it.
-func (c ChromedpImporter) confirmQuizPersisted(ctx context.Context, run chromedpRun, quizURL, bankName string, count int) error { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
-	var lastErr error
-	for range 3 {
-		if err := runResilient(ctx, run, chromedp.Steps(
-			chromedp.Sleep(preNavigateDelay),
-			chromedp.Navigate(quizURL),
-			chromedp.WaitReady(chromedp.CSS("body")),
-		)); err != nil {
-			lastErr = err
-			continue
-		}
-		if err := runResilient(ctx, run, chromedp.Poll[chromedp.Void](bankGroupPresentJS, chromedp.WithPollingTimeout(20*time.Second))); err != nil {
-			lastErr = err
-			continue
-		}
-		if err := runResilient(ctx, run, chromedp.Poll[chromedp.Void](randomGroupJS(bankName, count), chromedp.WithPollingTimeout(10*time.Second))); err != nil {
-			lastErr = err
-			continue
-		}
-		return nil
-	}
-	return fmt.Errorf("quiz was created but Canvas did not persist its Item Bank group (re-navigated to %s, no random group for %q with %d questions): %w", quizURL, bankName, count, lastErr)
 }
 
 // clickBankRowJS opens the Item Banks list entry named primary — or, if not
@@ -1740,6 +1484,9 @@ func validateQuizRequest(req *QuizRequest, requireBankID bool) error {
 	if req == nil {
 		return fmt.Errorf("random quiz request is required")
 	}
+	if err := ValidateTimeout(req.Timeout); err != nil {
+		return err
+	}
 	if req.QuestionCount <= 0 {
 		return fmt.Errorf("random quiz question count must be positive: %d", req.QuestionCount)
 	}
@@ -1906,7 +1653,7 @@ func (c ChromedpImporter) checkQuizCollision(ctx context.Context, run chromedpRu
 	if c.quizExists != nil {
 		collision, err = c.quizExists(ctx, title)
 	} else {
-		err = run(ctx, evaluateInto(quizExistsJS(title), &collision))
+		collision, err = c.quizTitleTaken(ctx, run, title)
 	}
 	if err != nil {
 		return fmt.Errorf("check quiz title collision: %w", err)
@@ -2049,19 +1796,14 @@ const questionCountSelector = `input[` + questionCountMarkerAttr + `]`
 // order. The label is a <span>, not a <label> element. The field itself is
 // the sole <input> inside the smallest ancestor that contains exactly one.
 func markQuestionCountInputJS() string {
-	return `(() => {
-		const span = Array.from(document.querySelectorAll('span')).find(s => s.children.length === 0 && s.textContent.trim() === 'Number of questions');
-		if (!span) return false;
-		let cur = span.parentElement;
-		for (let i = 0; i < 5 && cur; i++) {
-			const inputs = cur.querySelectorAll('input');
-			if (inputs.length === 1) {
-				inputs[0].setAttribute('` + questionCountMarkerAttr + `', '1');
-				return true;
-			}
-			cur = cur.parentElement;
-		}
-		return false;
+	return `(() => {` + editorHelpersJS + `
+		// An earlier group's editor can leave its marker behind: exactly one
+		// input may carry it.
+		document.querySelectorAll('input[` + questionCountMarkerAttr + `]').forEach(i => i.removeAttribute('` + questionCountMarkerAttr + `'));
+		const field = findCount();
+		if (!field) return false;
+		field.setAttribute('` + questionCountMarkerAttr + `', '1');
+		return true;
 	})()`
 }
 
@@ -2096,12 +1838,6 @@ const (
 	selectNewQuizEngineJS = `(() => { const nodes = Array.from(document.querySelectorAll('label,button,[role="radio"]')); const engine = nodes.find(el => el.innerText.trim().toLowerCase().startsWith('new quizzes')); if (!engine) return 'no_dialog'; engine.click(); const submit = Array.from(document.querySelectorAll('button')).find(el => /^(submit|continue)$/i.test(el.innerText.trim())); if (!submit) return engine.isConnected ? 'clicked_no_submit' : 'submitted'; submit.click(); return 'submitted'; })()`
 	quizSetupReadyJS      = `Boolean(document.querySelector('input[name="name"], input[aria-label*="Assignment Name" i], input[placeholder*="Assignment Name" i]')) || document.body.innerText.toLowerCase().includes('new quizzes')`
 	addFromBankReadyJS    = `document.body.innerText.toLowerCase().includes('add from item bank')`
-	// bankGroupPresentJS checks for the same structural marker
-	// clickEditBankGroupJS keys on — the per-group "Edit Bank containing
-	// questions N through M." control that only renders once Canvas has
-	// actually added the bank group to the quiz's page.
-	bankGroupPresentJS = `Array.from(document.querySelectorAll('[role="button"], button')).some(e => e.textContent.trim().startsWith('Edit Bank containing questions'))`
-
 	// Recorded live against UNT's Canvas instance (unt.instructure.com), which
 	// can present either of two different login forms depending on how the
 	// session got there: navigating straight to /login/canvas renders
@@ -2225,17 +1961,6 @@ func bankListCountMatchesJS(primary, fallback string, count int) string {
 	return fmt.Sprintf("(%s) === %d", bankListQuestionCountJS(primary, fallback), count)
 }
 
-// textXPathInsensitive builds the case-insensitive text-match XPath
-// expression used by the "add Item Bank to quiz" step in CreateRandomQuiz,
-// which needs to WaitEnabled on the identical node before clicking it — see
-// that step's doc comment for why the wait and click must resolve to exactly
-// the same node.
-func textXPathInsensitive(text string) string {
-	lower := strings.ToLower(text)
-	translate := "translate(normalize-space(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')"
-	return "//*[self::button or self::a or @role='button'][contains(" + translate + ", " + xpathString(lower) + ")]"
-}
-
 // clickJS returns a JS snippet that evaluates matchExpr (a JS expression
 // yielding a single Element, or null/undefined on no match) and, if found,
 // dispatches a real DOM .click() directly on it, instead of going through
@@ -2328,7 +2053,7 @@ func editBankActionNthJS(title string, n int) string {
 
 // clickTextInsensitiveJS is clickTextJS's case-insensitive-substring
 // counterpart, matching among button/a/[role="button"] elements — the same
-// element set textXPathInsensitive's XPath matched, kept for the InstUI
+// element set the old XPath lookup matched, kept for the InstUI
 // controls (e.g. "Quiz/Survey", "Build", "Done") that render their
 // clickable text with a case Canvas doesn't guarantee.
 func clickTextInsensitiveJS(text string) string {
@@ -2344,48 +2069,6 @@ func clickTextInsensitiveJS(text string) string {
 // elements in a dialog with more than one matching button.
 func clickXPathJS(xpath string) string {
 	return clickJS(`document.evaluate(` + jsString(xpath) + `, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue`)
-}
-
-// clickEditBankGroupJS matches the per-group "Edit Bank containing questions
-// N through M." control that appears on a bank group after it's added to a
-// quiz. Recorded live: the "All / Random" button visible at the top of the
-// panel is a separate *add more content* action (adds another bank/group),
-// not this group's edit toggle — clicking it does not reach the "Randomly
-// select questions" configuration this needs. It dispatches a JS .click()
-// rather than chromedp.Click's real mouse-event dispatch: recorded live, a
-// hit-test-based click at this element's computed center silently misses it
-// (no panel opens, no error), while a direct .click() call reliably reaches
-// its handler. Returns its own boolean success signal (found-and-clicked or
-// not) so callers can go through evaluateBool and error out instead of
-// silently no-oping on a selector miss.
-const clickEditBankGroupJS = `(() => {
-	const target = Array.from(document.querySelectorAll('[role="button"], button')).find(e => e.textContent.trim().startsWith('Edit Bank containing questions'));
-	if (target) { target.click(); return true; }
-	return false;
-})()`
-
-// clickRadioLabelJS clicks the <label> whose text matches (case-insensitive),
-// via JS .click() rather than textXPathInsensitive's XPath. Instructure's
-// radio buttons render their clickable text inside a <label>, not a
-// button/a/[role=button] — the tag set textXPathInsensitive's XPath matches
-// — so it never finds these controls at all. Returns its own boolean success
-// signal so callers can go through evaluateBool and error out instead of
-// silently no-oping on a selector miss.
-func clickRadioLabelJS(text string) string {
-	lower := strings.ToLower(text)
-	return `(() => {
-		const target = Array.from(document.querySelectorAll('label')).find(l => l.textContent.trim().toLowerCase().includes(` + jsString(lower) + `));
-		if (target) { target.click(); return true; }
-		return false;
-	})()`
-}
-
-func quizExistsJS(title string) string {
-	return `Array.from(document.querySelectorAll('a,button,[role="button"],h2,h3')).some(el => el.innerText.trim() === ` + jsString(title) + `)`
-}
-
-func randomGroupJS(bankName string, count int) string {
-	return fmt.Sprintf(`(() => { const text = document.body.innerText.toLowerCase(); return text.includes(%q) && text.includes('random') && text.includes(%q); })()`, strings.ToLower(strings.TrimSpace(bankName)), fmt.Sprintf("%d", count))
 }
 
 // createBankSubmitSelector selects the create-bank dialog's submit button by
@@ -2818,3 +2501,12 @@ func radioLabelPresentJS(text string) string {
 // rather than WaitNotPresent so a dialog that stays open (e.g. a validation
 // error) fails within 15s instead of the whole outer budget.
 const dialogClosedJS = `!document.querySelector("[role=dialog]")`
+
+// quizBudget is the budget of a quiz workflow's working context: the explicit
+// time limit when there is one, otherwise the automatic budget.
+func quizBudget(timeout, automatic time.Duration) time.Duration {
+	if timeout > 0 {
+		return timeout
+	}
+	return automatic
+}

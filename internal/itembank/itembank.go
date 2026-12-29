@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Existing controls how Import behaves when req.BankName already exists.
@@ -31,6 +32,9 @@ type Request struct {
 	ExpectedBankName  string
 	ExpectedItemCount int
 	OnExisting        Existing
+	// Timeout bounds the whole run, recovery and polls included. Zero keeps the
+	// automatic budget (see importTimeout).
+	Timeout time.Duration
 }
 
 // Result reports the Item Bank an Import call created or appended to.
@@ -64,13 +68,18 @@ type QuizRequest struct {
 	BankID           string
 	BankName         string
 	QuestionCount    int
+	// Timeout bounds the whole run. Zero keeps the automatic budget.
+	Timeout time.Duration
 }
 
 // QuizResult reports the New Quiz a CreateRandomQuiz call created.
 type QuizResult struct {
-	QuizURL       string
-	Title         string
+	QuizURL string
+	Title   string
+	// QuestionCount is the number of random questions the quiz draws in total.
 	QuestionCount int
+	// Draws lists the groups the quiz holds, in order.
+	Draws []QuizDraw
 }
 
 // RandomQuizCreator creates an unpublished New Quiz using random questions

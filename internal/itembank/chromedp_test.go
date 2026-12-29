@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -88,6 +89,9 @@ func TestChromedpImporterImport_Table(t *testing.T) { //nolint:gocyclo // table 
 			calls := 0
 			bankExistsCalls := 0
 			importer := ChromedpImporter{bankNameCount: oneBankNamed, run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
+				if isFocusCall(actions) {
+					return nil
+				}
 				calls++
 				if calls == tt.failAt {
 					return errors.New("browser failed")
@@ -296,6 +300,9 @@ func TestChromedpImporterRecoverStuckImport_Table(t *testing.T) {
 			importer := ChromedpImporter{
 				bankNameCount: oneBankNamed,
 				run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
+					if isFocusCall(actions) {
+						return nil
+					}
 					calls++
 					if sameBatch(actions[0], navBatch) {
 						navs++
@@ -423,6 +430,9 @@ func TestChromedpImporterPollBankItemCount_UsesListPredicate(t *testing.T) {
 			importer := ChromedpImporter{
 				bankNameCount: oneBankNamed,
 				run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
+					if isFocusCall(actions) {
+						return nil
+					}
 					if !sameBatch(actions[0], navBatch) && !sameBatch(actions[0], openBatch) {
 						polls++
 					}
@@ -505,7 +515,7 @@ func TestChromedpImporterStableBankItemCount_Table(t *testing.T) {
 // content rather than always erroring out and leaving a stray empty bank
 // behind; a non-timeout error (or a timeout with no content found) still
 // fails as before.
-func TestChromedpImporterImport_RecoversFromUploadTimeout(t *testing.T) {
+func TestChromedpImporterImport_RecoversFromUploadTimeout(t *testing.T) { //nolint:gocyclo // table covers the recovery state machine
 	t.Parallel()
 	for _, tt := range []struct {
 		name          string
@@ -529,7 +539,10 @@ func TestChromedpImporterImport_RecoversFromUploadTimeout(t *testing.T) {
 			calls := 0
 			importer := ChromedpImporter{
 				bankNameCount: oneBankNamed,
-				run: func(_ context.Context, _ ...chromedp.Action[chromedp.Void]) error {
+				run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
+					if isFocusCall(actions) {
+						return nil
+					}
 					calls++
 					if calls == tt.failAt {
 						return tt.failErr
@@ -842,6 +855,9 @@ func TestChromedpImporterPollBankItemCount_Table(t *testing.T) { //nolint:gocycl
 			importer := ChromedpImporter{
 				bankNameCount: oneBankNamed,
 				run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
+					if isFocusCall(actions) {
+						return nil
+					}
 					calls++
 					// runResilient always calls run with a single action; identify
 					// the list-navigate and open-bank batches by their func literal
@@ -904,8 +920,13 @@ func TestChromedpImporterImport_AbortsOnUnknownBaseline(t *testing.T) {
 	calls := 0
 	importer := ChromedpImporter{
 		bankNameCount: oneBankNamed,
-		run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { calls++; return nil },
-		findBank:      func(context.Context, string) (bool, error) { return true, nil }, // existing bank
+		run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
+			if !isFocusCall(actions) {
+				calls++
+			}
+			return nil
+		},
+		findBank: func(context.Context, string) (bool, error) { return true, nil }, // existing bank
 		// The mocked run field never populates chromedp.Evaluate's
 		// out-parameter, so the "open bank" click (routed through
 		// evaluateBool) needs this hook to succeed and reach the baseline
@@ -957,9 +978,14 @@ func TestChromedpImporterImport_VerifiesMetadata(t *testing.T) {
 			bankItemCountCalls := 0
 			importer := ChromedpImporter{
 				bankNameCount: oneBankNamed,
-				run:           func(context.Context, ...chromedp.Action[chromedp.Void]) error { calls++; return nil },
-				findBank:      func(context.Context, string) (bool, error) { return true, nil },
-				bankTitle:     func(context.Context) (string, error) { return tt.title, tt.titleErr },
+				run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
+					if !isFocusCall(actions) {
+						calls++
+					}
+					return nil
+				},
+				findBank:  func(context.Context, string) (bool, error) { return true, nil },
+				bankTitle: func(context.Context) (string, error) { return tt.title, tt.titleErr },
 				// The mocked run field never populates chromedp.Evaluate's
 				// out-parameter, so every evaluateBool-routed click (open
 				// bank, popover trigger, menu item, Import button) needs this
@@ -1378,28 +1404,6 @@ func TestBankListCountMatchesJS_Table(t *testing.T) {
 	}
 }
 
-func TestQuizExistsJS_Table(t *testing.T) {
-	t.Parallel()
-	for _, tt := range []struct{ name, title string }{
-		{name: "plain title", title: "Chapter 1 Quiz"},
-		{name: "title with quote", title: `Chapter "1" Quiz`},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			if got := quizExistsJS(tt.title); !strings.Contains(got, jsString(tt.title)) {
-				t.Fatalf("quizExistsJS(%q) = %q, want it to embed the title", tt.title, got)
-			}
-		})
-	}
-}
-
-func TestBankGroupPresentJS(t *testing.T) {
-	t.Parallel()
-	if !strings.Contains(bankGroupPresentJS, "Edit Bank containing questions") {
-		t.Fatalf("bankGroupPresentJS = %q, want it to check for the per-group edit control", bankGroupPresentJS)
-	}
-}
-
 func TestChromedpImporterEnsureSession_Table(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
@@ -1721,27 +1725,29 @@ func TestChromedpImporterCreateRandomQuiz_Table(t *testing.T) { //nolint:gocyclo
 		{name: "picker search fails", count: 2, failAt: 8, expectedCalls: 8, wantErr: "select Item Bank"},
 		{name: "picker list never settles", count: 2, evalBoolFailOn: "pickerReady", expectedCalls: 8, wantErr: "could not confirm"},
 		{name: "picker bank not found", count: 2, evalBoolFailOn: "pickerChoose", expectedCalls: 9, wantErr: "not found in picker"},
-		// "Build" is now clicked via evaluateBool (JS dispatch), not a plain
-		// run() call, so its miss is injected the same way as the other
-		// InstUI click sites below (evalBoolFailOn), not failAt.
+		// "Build" is clicked via evaluateBool (JS dispatch), not a plain run()
+		// call, so its miss is injected the same way as the other InstUI click
+		// sites below (evalBoolFailOn), not failAt.
 		{name: "build quiz", count: 2, evalBoolFailOn: "build", expectedCalls: 5, wantErr: "build quiz"},
 		{name: "add bank not enabled", count: 2, failAt: 9, expectedCalls: 9, wantErr: "add Item Bank to quiz"},
-		{name: "bank group never appears", count: 2, failAt: 10, expectedCalls: 10, wantErr: "wait for bank group to appear"},
-		{name: "edit control missing", count: 2, evalBoolFailOn: "Edit Bank containing questions", expectedCalls: 10, wantErr: "Edit Bank containing questions"},
-		{name: "random option missing", count: 2, evalBoolFailOn: "randomly select questions", expectedCalls: 11, wantErr: "Randomly select questions"},
-		{name: "question count field missing", count: 2, evalBoolFailOn: "Number of questions", expectedCalls: 11, wantErr: "Number of questions"},
-		{name: "evalBool error propagates", count: 2, evalBoolErrOn: "Edit Bank containing questions", expectedCalls: 10, wantErr: "evalBool boom"},
-		{name: "random option evalBool error", count: 2, evalBoolErrOn: "randomly select questions", expectedCalls: 11, wantErr: "evalBool boom"},
-		{name: "question count evalBool error", count: 2, evalBoolErrOn: "Number of questions", expectedCalls: 11, wantErr: "evalBool boom"},
-		// "Done" is likewise clicked via evaluateBool now.
-		{name: "save group", count: 2, evalBoolFailOn: "done", expectedCalls: 12, wantErr: "save Item Bank group"},
-		{name: "verify group", count: 2, failAt: 13, expectedCalls: 13, wantErr: "verify random group"},
-		{name: "read URL", count: 2, locationErr: errors.New("location unavailable"), expectedCalls: 13, wantErr: "read quiz URL"},
-		{name: "empty quiz URL", count: 2, locationURL: "  ", expectedCalls: 13, wantErr: "quiz URL is empty", wantEmptyURL: true},
-		{name: "persistence not confirmed", count: 2, failFrom: 14, expectedCalls: 16, wantErr: "did not persist", wantEmptyURL: true},
-		{name: "persistence retries then succeeds", count: 3, failAt: 14, wantURL: "https://canvas.example.edu/courses/7/quizzes/9", wantTitle: "Bank Quiz", expectedCalls: 17},
-		{name: "persistence bank-group check fails then retries succeed", count: 3, failAt: 15, wantURL: "https://canvas.example.edu/courses/7/quizzes/9", wantTitle: "Bank Quiz", expectedCalls: 18},
-		{name: "persistence random-group check fails then retries succeed", count: 3, failAt: 16, wantURL: "https://canvas.example.edu/courses/7/quizzes/9", wantTitle: "Bank Quiz", expectedCalls: 19},
+		{name: "return to quiz button missing", count: 2, evalBoolFailOn: "return to quiz", expectedCalls: 9, wantErr: "return to quiz"},
+		{name: "picker dialog never closes", count: 2, failAt: 10, expectedCalls: 10, wantErr: "return to quiz"},
+		{name: "bank group never appears", count: 2, failAt: 11, expectedCalls: 11, wantErr: "wait for bank group to appear"},
+		{name: "edit control missing", count: 2, evalBoolFailOn: "sdk-edit-question-button", expectedCalls: 11, wantErr: "edit control of group 1 was not found"},
+		{name: "edit panel never opens", count: 2, failAt: 12, expectedCalls: 12, wantErr: "wait for edit panel"},
+		{name: "no group has the wanted source bank", count: 2, evalBoolFailOn: "source bank", expectedCalls: 13, wantErr: `"Bank" as its Source bank`},
+		{name: "random option missing", count: 2, evalBoolFailOn: "randomly select questions", expectedCalls: 12, wantErr: "Randomly select questions"},
+		{name: "question count field missing", count: 2, evalBoolFailOn: "data-pdf2qti-question-count", expectedCalls: 12, wantErr: "Number of questions"},
+		{name: "evalBool error propagates", count: 2, evalBoolErrOn: "sdk-edit-question-button", expectedCalls: 11, wantErr: "evalBool boom"},
+		{name: "random option evalBool error", count: 2, evalBoolErrOn: "randomly select questions", expectedCalls: 12, wantErr: "evalBool boom"},
+		{name: "question count evalBool error", count: 2, evalBoolErrOn: "data-pdf2qti-question-count", expectedCalls: 12, wantErr: "evalBool boom"},
+		// "Done" is likewise clicked via evaluateBool.
+		{name: "save group", count: 2, evalBoolFailOn: "done", expectedCalls: 13, wantErr: "save Item Bank group"},
+		{name: "read URL", count: 2, locationErr: errors.New("location unavailable"), expectedCalls: 6, wantErr: "read quiz URL"},
+		{name: "empty quiz URL", count: 2, locationURL: "  ", expectedCalls: 6, wantErr: "quiz URL is empty", wantEmptyURL: true},
+		{name: "persistence not confirmed", count: 2, failFrom: 15, expectedCalls: 17, wantErr: "did not persist", wantEmptyURL: true},
+		{name: "persistence retries then succeeds", count: 3, failAt: 15, wantURL: "https://canvas.example.edu/courses/7/quizzes/9", wantTitle: "Bank Quiz", expectedCalls: 17},
+		{name: "persistence group-count check fails then retries succeed", count: 3, failAt: 16, wantURL: "https://canvas.example.edu/courses/7/quizzes/9", wantTitle: "Bank Quiz", expectedCalls: 18},
 		{name: "collision", count: 2, collision: true, expectedCalls: 1, wantErr: "already exists"},
 		{name: "collision check error", count: 2, collisionErr: errors.New("lookup unavailable"), expectedCalls: 1, wantErr: "check quiz title collision"},
 	}
@@ -1751,7 +1757,10 @@ func TestChromedpImporterCreateRandomQuiz_Table(t *testing.T) { //nolint:gocyclo
 			calls := 0
 			creator := ChromedpImporter{
 				bankNameCount: oneBankNamed,
-				run: func(_ context.Context, _ ...chromedp.Action[chromedp.Void]) error {
+				run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
+					if isFocusCall(actions) {
+						return nil
+					}
 					calls++
 					if tt.failAt != 0 && calls == tt.failAt {
 						return errors.New("browser failed")
@@ -1769,6 +1778,13 @@ func TestChromedpImporterCreateRandomQuiz_Table(t *testing.T) { //nolint:gocyclo
 					return url, tt.locationErr
 				},
 				quizExists: func(context.Context, string) (bool, error) { return tt.collision, tt.collisionErr },
+				groupState: func(context.Context, int) (groupState, error) {
+					bank := "Bank"
+					if tt.name == "existing quiz suffix" {
+						bank = "Bank Quiz"
+					}
+					return groupState{Source: bank, Random: true, Count: strconv.Itoa(tt.count)}, nil
+				},
 				evalBool: func(_ context.Context, js string) (bool, error) {
 					lower := strings.ToLower(js)
 					if tt.evalBoolErrOn != "" && strings.Contains(lower, strings.ToLower(tt.evalBoolErrOn)) {
@@ -1917,7 +1933,10 @@ func TestChromedpImporterPreflightRandomQuiz_Table(t *testing.T) {
 			calls := 0
 			creator := ChromedpImporter{
 				bankNameCount: oneBankNamed,
-				run: func(context.Context, ...chromedp.Action[chromedp.Void]) error {
+				run: func(_ context.Context, actions ...chromedp.Action[chromedp.Void]) error {
+					if isFocusCall(actions) {
+						return nil
+					}
 					calls++
 					if calls == tt.failAt {
 						return errors.New("browser failed")
@@ -1947,3 +1966,10 @@ func TestChromedpImporterPreflightRandomQuiz_Table(t *testing.T) {
 // oneBankNamed is the bankNameCount hook for tests that mock the browser: the
 // bank is always unique.
 func oneBankNamed(context.Context, string) (int, error) { return 1, nil }
+
+// isFocusCall reports whether a run call is the session-setup call
+// (startSession), so counting mocks can ignore it and keep counting the
+// workflow's own steps.
+func isFocusCall(actions []chromedp.Action[chromedp.Void]) bool {
+	return len(actions) == 1 && reflect.ValueOf(actions[0]).Pointer() == reflect.ValueOf(focusSession).Pointer()
+}

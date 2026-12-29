@@ -74,6 +74,9 @@ type pickerAPI struct {
 	// request itself has finished, so its resource entry exists).
 	renderDelays map[string]time.Duration
 	noBox        bool
+	// transform, when set, rewrites the served page (other fixtures build on
+	// the picker's).
+	transform func(string) string
 	// keepRows leaves the old rows in place while a search is pending (an app
 	// with no spinner).
 	keepRows bool
@@ -141,7 +144,11 @@ func newPickerServer(t *testing.T, a *pickerAPI) string {
 		if a.noBox {
 			page = strings.Replace(page, pickerBoxHTML, "", 1)
 		}
-		_, _ = fmt.Fprintf(w, page, a.perKey, a.keepRows, a.renderDelayJSON())
+		out := fmt.Sprintf(page, a.perKey, a.keepRows, a.renderDelayJSON())
+		if a.transform != nil {
+			out = a.transform(out)
+		}
+		_, _ = fmt.Fprint(w, out)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)

@@ -248,3 +248,23 @@ Browser contract tests, disposable Canvas course:
 
 These contract tests need credentials and a target Canvas tenant, so they must be
 opt-in (`CANVAS_BROWSER_E2E=1`) and never run in normal `go test ./...`.
+
+## Verifying a bank
+
+`verify-bank` (and the `--verify` step at the end of `import-bank`) reads the
+live bank back and compares it with the QTI package. Canvas serves a bank's
+questions to its own page: opening `/courses/{course}/banks/{bank id}` makes
+the page fetch `GET https://{quiz-api host}/api/banks/{bank id}/bank_entries/search?page=1`
+and answer `{"total": N, "entries": [...]}`, 50 entries a page. The verifier
+enables the CDP Network domain before navigating, takes the response body after
+`loadingFinished`, and matches the request by URL path suffix (never by host).
+It reads no token and makes no request of its own. Further pages come from
+clicking the page's numbered pagination buttons (the button whose last text
+line is the page number), which makes the page fetch `page=2`, `page=3`, ....
+
+Stems and choices are normalized before comparing: real HTML tags are stripped
+first (`<code>` becomes backticks, `<br>` a newline, `p`/`div`/`span`/`pre`
+vanish) and entities are decoded afterwards. The order matters: Canvas is known
+to drop tag-like text such as `<stdio.h>` on import, and decoding first would
+turn `&lt;stdio.h&gt;` into a "tag" that stripping then deletes, hiding the loss.
+Tag-like text that is not a known HTML tag stays in the normalized text.
