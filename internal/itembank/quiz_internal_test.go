@@ -386,3 +386,38 @@ func TestChromedpImporterCreateQuiz_ReadsOnlyTheNewGroupPerBank(t *testing.T) {
 		t.Fatalf("group editors opened for reading = %d, want %d (one per bank, then every group once)", h.stateReads, want)
 	}
 }
+
+// TestClickStep: a click that opens another page is sent once, and losing the
+// page while reading its result means that it worked.
+func TestClickStep(t *testing.T) {
+	t.Parallel()
+	failure := errors.New("evaluation failed")
+	for _, tt := range []struct {
+		name    string
+		err     error
+		wantErr string
+	}{
+		{name: "page torn down by the navigation", err: errors.New("Cannot find context with specified id (-32000)")},
+		{name: "other error", err: failure, wantErr: failure.Error()},
+		{name: "control missing", wantErr: "no such button"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			run := func(context.Context, ...chromedp.Action[chromedp.Void]) error {
+				calls++
+				if calls > 1 {
+					return nil // the new page, where the control is not found
+				}
+				return tt.err
+			}
+			err := ChromedpImporter{}.clickStep(run, "click", "true", "no such button").do(t.Context())
+			if calls != 1 {
+				t.Errorf("clicked %d times, want once", calls)
+			}
+			if tt.wantErr == "" && err != nil || tt.wantErr != "" && (err == nil || err.Error() != tt.wantErr) {
+				t.Errorf("error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}

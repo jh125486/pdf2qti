@@ -452,11 +452,24 @@ func runQuizSteps(ctx context.Context, steps []quizStep, onStep func(label strin
 	return nil
 }
 
-// clickStep is a step that clicks a control found by js, failing with notFound
-// when there is none.
+// clickStep is a step that clicks a control that opens another page, found by
+// js, failing with notFound when there is none. It clicks only once: when the
+// navigation tears down the page before the click's result is read, the click
+// has worked, and a retry would look for the control on the new page and report
+// it missing. The step after it waits for the new page, so a page torn down for
+// any other reason still fails there.
 func (c ChromedpImporter) clickStep(run chromedpRun, label, js, notFound string) quizStep { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
 	return quizStep{label, func(ctx context.Context) error {
-		ok, err := c.evaluateBool(ctx, run, js)
+		var ok bool
+		var err error
+		if c.evalBool != nil {
+			ok, err = c.evalBool(ctx, js)
+		} else {
+			err = run(ctx, evaluateInto(js, &ok))
+		}
+		if isNavigationTeardown(err) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -471,8 +484,8 @@ func (c ChromedpImporter) clickStep(run chromedpRun, label, js, notFound string)
 func (c ChromedpImporter) quizSetupSteps(run chromedpRun, title string) []quizStep { //nolint:gocritic // ChromedpImporter is passed by value throughout this file
 	return []quizStep{
 		// The visible "+" is a separate icon, not part of the button's
-		// textContent (recorded live: the actual text is "Quiz/Survey"). Routes
-		// through evaluateBool (rather than a bare chromedp.Evaluate(..., nil))
+		// textContent (recorded live: the actual text is "Quiz/Survey"). The
+		// click's result is read (rather than a bare chromedp.Evaluate(..., nil))
 		// so a click that silently misses errors out here instead of running
 		// on into steps that assume the quiz builder actually opened.
 		c.clickStep(run, "open quiz creator", clickTextInsensitiveJS("Quiz/Survey"), `"Quiz/Survey" control not found`),
