@@ -280,8 +280,9 @@ point, such as `[U+E003]`, so no text can equal a marker. A literal `⟦` or `�
 in a stem is escaped as `⟦⟦` or `⟦⟧`, so the visible form cannot be forged
 either.
 
-A quoted attribute value may contain `>`, and a `<` that does not start a tag,
-comment or closing tag (`alt="i < n"`); a tag with a stray quote
+Attributes are read by HTML's rules, so a quoted value may contain `<` and `>`
+(`alt="1 << 2"`) and the first of two equal attributes counts; a tag with a
+stray quote
 (`<b it's>`) is not recognized as a tag. Tag-like text that is not a known
 HTML tag stays in the normalized text, and so does a known tag in the package
 that is never closed, such as `goto <label>`. This holds for `<p>` and `<li>`

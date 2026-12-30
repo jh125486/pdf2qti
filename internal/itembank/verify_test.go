@@ -61,6 +61,15 @@ func TestNormalizeHTML_Table(t *testing.T) {
 		{name: "greater-than inside a double-quoted attribute value", in: `<img src="a" alt="x > y">`, want: "⟦image: x > y⟧"},
 		{name: "greater-than inside a single-quoted attribute value", in: `<span title='a > b'>text</span>`, want: "text"},
 		{name: "a stray quote makes it text, not a tag", in: `<b it's>x`, want: `<b it's>x`},
+		{name: "a tag-like run in a quoted value", in: `<img src="a.png" alt="i<n and <b>">`, want: "⟦image: i<n and <b>⟧"},
+		{name: "shift operators in a quoted value", in: `<img src="a.png" alt="1 << 2">|<img src='a.png' alt='<<'>`, want: "⟦image: 1 << 2⟧|⟦image: <<⟧"},
+		{name: "spaces around the equals sign", in: `<img src = "a.png" alt = 'x < y'>`, want: "⟦image: x < y⟧"},
+		{name: "no space between two attributes", in: `<img src="a.png"alt="pipe">`, want: "⟦image: pipe⟧"},
+		{name: "the first of two alts counts", in: `<img src=x alt="one" ALT="two">|<img src=x alt="" alt="two">`, want: "⟦image: one⟧|⟦image⟧"},
+		{name: "a slash belongs to an unquoted value", in: `<img src=x alt=docs/>|<img src=x alt=docs />|<img src=x alt="docs"/>`, want: "⟦image: docs/⟧|⟦image: docs⟧|⟦image: docs⟧"},
+		{name: "overflowing references are not markers", in: "2&#x10000E003;10&#4295024644;", want: "2[U+E003]10[U+E004]"},
+		{name: "a reference split by a removed tag is no reference to a marker", in: "&#57<!-- -->347;10&#57<b></b>348;", want: "9347;109348;"},
+		{name: "a marker reference in an alt", in: `<img src=a alt="x&#57352;y">`, want: "⟦image: x[U+E008]y⟧"},
 		{name: "data-src is not src", in: `<img data-src="x" alt="a">`, want: `<img data-src="x" alt="a">`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -129,6 +138,10 @@ func TestNormalizePackageHTML_Table(t *testing.T) {
 		{name: "nested and matched", in: "<div><span>a</span><span>b</span></div>", want: "ab"},
 		{name: "headers stay text", in: "Include <stdio.h> first", want: "Include <stdio.h> first"},
 		{name: "comment dropped", in: "a<!-- note -->b", want: "ab"},
+		{name: "an unquoted address ending in a slash does not close its tag", in: `<a href=http://x.example/>link</a>`, want: "link", live: `<a href="http://x.example/">link</a>`},
+		{name: "a self-closed tag needs no closing tag", in: `a<span class="x"/>b`, want: "ab"},
+		{name: "private-use characters and references are not markers", in: "x\ue003y &#57347;", want: "x[U+E003]y [U+E003]"},
+		{name: "a private-use reference in pre", in: "<pre>a &#57344;\n b</pre>", want: "a [U+E000]\n b", live: "<pre>a &#xE000;\n b</pre>"},
 		{name: "case-insensitive pairing", in: "<B>x</b>", want: "x"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -278,6 +291,24 @@ func TestReadPackage_OnePairMatching(t *testing.T) {
 	}
 	if q := pkg.Questions[0]; q.Kind != itembank.KindOther || q.Other != "matching" {
 		t.Fatalf("question = %+v, want a matching question", q)
+	}
+}
+
+// TestReadPackage_Ordering: an ordering question is a type verify-bank cannot
+// compare, so against the live one it gives a warning and no difference.
+func TestReadPackage_Ordering(t *testing.T) {
+	t.Parallel()
+	pkg, err := itembank.ReadPackage(writePackage(t, qtiItem("q1", "Order these", "Ordered", []string{"first", "second"}, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q := pkg.Questions[0]; q.Kind != itembank.KindOther || q.Other != "ordering" {
+		t.Fatalf("question = %+v, want an ordering question", q)
+	}
+	live := []itembank.Question{{Kind: itembank.KindOther, Other: "question type Ordering", Stem: "Order these"}}
+	diffs, warnings := itembank.Compare(pkg.Questions, live, false)
+	if want := []string{"question 1 (ordering): key/choices not verified"}; len(diffs) != 0 || !slices.Equal(warnings, want) {
+		t.Fatalf("Compare() = %v, %q, want no difference and %q", diffs, warnings, want)
 	}
 }
 

@@ -279,6 +279,8 @@ func (item *qtiXMLItem) unsupportedType() string {
 	switch {
 	case len(p.Lids) > 1, len(p.Lids) == 1 && strings.TrimSpace(p.Lids[0].Prompt) != "":
 		return "matching"
+	case len(p.Lids) == 1 && strings.EqualFold(p.Lids[0].Cardinality, "Ordered"):
+		return "ordering"
 	case len(p.Strings) > 0:
 		return "short answer or essay"
 	case len(p.Numbers) > 0:

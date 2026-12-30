@@ -4,17 +4,14 @@ import (
 	"fmt"
 	"html"
 	"regexp"
-	"strconv"
 	"strings"
 )
 
 // tagAttributes matches a tag's attributes: whitespace, then any run of
-// characters other than < and >, quotes, or a quoted value. A quoted value may
-// hold a ">" and a "<" that does not start a tag, comment or closing tag (not
-// followed by a letter, "/" or "!"), as in alt="i < n"; a tag with a stray
-// quote is not a tag. Go's regexp has no lookahead, so the character after the
-// "<" is consumed.
-const tagAttributes = `(?:\s(?:[^<>"']|"(?:[^"<]|<[^A-Za-z/!"<])*<?"|'(?:[^'<]|<[^A-Za-z/!'<])*<?')*)?`
+// characters other than < and >, and quotes. As in HTML, a quoted value that
+// follows an equals sign runs to the closing quote whatever it holds (alt="i<n",
+// alt="1 << 2", alt="a > b"); a tag with a stray quote is not a tag.
+const tagAttributes = `(?:\s(?:[^<>"'=]|=\s*"[^"]*"|=\s*'[^']*'|=)*)?`
 
 // htmlTagPattern matches the shape of an HTML tag: an optional slash, a name of
 // letters and digits, optional attributes (see tagAttributes) and an optional
@@ -40,41 +37,71 @@ func setOf(names ...string) map[string]bool {
 	return set
 }
 
-var (
-	// attributePattern matches one attribute of a tag, the value (if any) in
-	// double, single or no quotes. Quoted values are consumed whole, so an
-	// attribute name inside a value is never taken for an attribute.
-	attributePattern = regexp.MustCompile(`(?s)\s([^\s=/>"']+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?`)
-	// tagEnding is what ends a tag after its attributes.
-	tagEnding = regexp.MustCompile(`\s*/?>$`)
-)
+// tagSpace is the whitespace that separates a tag's attributes.
+const tagSpace = " \t\n\f\r"
+
+// parseAttributes reads the attributes of a tag htmlTagPattern matched, by the
+// rules of the HTML tokenizer: names are case-insensitive, the first of two
+// equal names counts, attributes need no space after a quoted value, and a slash
+// in an unquoted value belongs to the value, so <a href=x/> is not self-closing.
+// Values are not decoded.
+func parseAttributes(tag string) (attrs map[string]string, selfClosing bool) {
+	attrs = map[string]string{}
+	s := strings.TrimSuffix(tag, ">")
+	at := strings.IndexAny(s, tagSpace+"/")
+	if at < 0 {
+		return attrs, false
+	}
+	for s = s[at:]; ; {
+		rest := strings.TrimLeft(s, tagSpace+"/")
+		if rest == "" {
+			return attrs, strings.HasSuffix(s, "/")
+		}
+		// An equals sign that starts a name is part of it.
+		end := strings.IndexAny(rest[1:], tagSpace+"/=") + 1
+		if end == 0 {
+			end = len(rest)
+		}
+		name, value := strings.ToLower(rest[:end]), ""
+		s = rest[end:]
+		if after, ok := strings.CutPrefix(strings.TrimLeft(s, tagSpace), "="); ok {
+			value, s = attributeValue(strings.TrimLeft(after, tagSpace))
+		}
+		if _, seen := attrs[name]; !seen {
+			attrs[name] = value
+		}
+	}
+}
+
+// attributeValue splits s, which starts after an attribute's equals sign, into
+// the value and what follows it.
+func attributeValue(s string) (value, rest string) {
+	if s != "" && (s[0] == '"' || s[0] == '\'') {
+		if value, rest, ok := strings.Cut(s[1:], s[:1]); ok {
+			return value, rest
+		}
+	}
+	if end := strings.IndexAny(s, tagSpace); end >= 0 {
+		return s[:end], s[end:]
+	}
+	return s, ""
+}
 
 // imageReplacement is the text an <img> with a src attribute normalizes to: a
 // marker (see foldText) that reads as ⟦image: alt⟧ and that decoded text cannot
 // equal, with its alt text, so a rewritten src is no difference but a dropped
-// image or a changed description is. The alt text is decoded and its
-// whitespace folded here, then escaped again so that foldText decodes it only
-// once. An <img> without src is not an image Canvas keeps, so it stays text.
+// image or a changed description is. An <img> without src is not an image
+// Canvas keeps, so it stays text.
 func imageReplacement(tag string) string {
-	attrs := tagEnding.ReplaceAllString(tag[len("<img"):], "")
-	hasSrc, alt := false, ""
-	for _, m := range attributePattern.FindAllStringSubmatch(attrs, -1) {
-		switch strings.ToLower(m[1]) {
-		case "src":
-			hasSrc = true
-		case "alt":
-			alt = m[2] + m[3] + m[4]
-		}
+	attrs, _ := parseAttributes(tag)
+	if _, ok := attrs["src"]; !ok {
+		return decodeText(tag)
 	}
-	alt = strings.Join(strings.Fields(html.UnescapeString(alt)), " ")
-	switch {
-	case !hasSrc:
-		return tag
-	case alt == "":
+	alt := strings.Join(strings.Fields(decodeText(attrs["alt"])), " ")
+	if alt == "" {
 		return preImage
-	default:
-		return preImageOpen + html.EscapeString(alt) + preImageClose
 	}
+	return preImageOpen + alt + preImageClose
 }
 
 // htmlTagReplacement is the text a matched tag normalizes to. Only markup is
@@ -85,7 +112,7 @@ func imageReplacement(tag string) string {
 // with a src a marker too (see imageReplacement). Anything else that merely
 // looks like a tag (a C header written as <stdio.h>, a C++ one as <string>) is
 // text and is kept, so that text Canvas silently dropped on import still shows
-// as a difference.
+// as a difference. That kept text comes back decoded (see decodeText).
 func htmlTagReplacement(tag string) string {
 	if strings.HasPrefix(tag, "<!--") {
 		return ""
@@ -108,7 +135,7 @@ func htmlTagReplacement(tag string) string {
 	case inlineTags[name]:
 		return ""
 	default:
-		return tag
+		return decodeText(tag)
 	}
 }
 
@@ -122,7 +149,7 @@ const (
 
 // Markers for the tags that stay visible in the normalized text. They are
 // private-use characters, and scrubPrivateUse removes any such character from
-// the input, so no text can equal them. foldText turns them into ⟦...⟧ for the
+// the input and from decoded text, so no text can equal them. foldText turns them into ⟦...⟧ for the
 // messages, after escaping any ⟦ or ⟧ the text itself holds (⟦ becomes ⟦⟦ and
 // ⟧ becomes ⟦⟧), so the visible form cannot be forged either.
 const (
@@ -141,30 +168,39 @@ var scriptMarkers = map[string][2]string{
 	"sub": {preSubOpen, preSubClose},
 }
 
-// privateUseReference matches a numeric character reference, with or without
-// its semicolon and with any number of leading zeros.
-var privateUseReference = regexp.MustCompile(`&#(?:[xX]0*([0-9A-Fa-f]+)|0*(\d+));?`)
+// privateUseScrubber replaces the characters U+E000 to U+E009.
+var privateUseScrubber = func() *strings.Replacer {
+	var pairs []string
+	for r := '\uE000'; r <= '\uE009'; r++ {
+		pairs = append(pairs, string(r), fmt.Sprintf("[U+%04X]", r))
+	}
+	return strings.NewReplacer(pairs...)
+}()
 
-// scrubPrivateUse replaces the characters U+E000 to U+E009, which the
-// normalizer uses as markers, written raw or as numeric references, with their
-// visible code point, so that input can never equal a marker.
-func scrubPrivateUse(raw string) string {
-	scrub := func(r rune) string { return fmt.Sprintf("[U+%04X]", r) }
-	raw = privateUseReference.ReplaceAllStringFunc(raw, func(ref string) string {
-		m := privateUseReference.FindStringSubmatch(ref)
-		base, digits := 10, m[2]
-		if m[1] != "" {
-			base, digits = 16, m[1]
-		}
-		if n, err := strconv.ParseUint(digits, base, 32); err == nil && n >= 0xE000 && n <= 0xE009 {
-			return scrub(rune(n))
-		}
-		return ref
-	})
-	return strings.NewReplacer(
-		"\uE000", scrub(0xE000), "\uE001", scrub(0xE001), "\uE002", scrub(0xE002), "\uE003", scrub(0xE003), "\uE004", scrub(0xE004),
-		"\uE005", scrub(0xE005), "\uE006", scrub(0xE006), "\uE007", scrub(0xE007), "\uE008", scrub(0xE008), "\uE009", scrub(0xE009),
-	).Replace(raw)
+// scrubPrivateUse replaces the private-use characters that the normalizer uses
+// as markers with their visible code point, so that text can never equal a
+// marker.
+func scrubPrivateUse(s string) string {
+	return privateUseScrubber.Replace(s)
+}
+
+// preMarker matches the whitespace markers protectPre leaves in the text.
+var preMarker = regexp.MustCompile("[" + preNewline + preSpace + preTab + "]")
+
+// decodeText decodes the entities of the text between two tags. It works on one
+// such piece at a time, before the pieces are joined, so a reference is never
+// formed across a removed tag, and it scrubs what it decoded, so that no
+// spelling of a reference yields a marker. The markers of protectPre pass.
+func decodeText(s string) string {
+	var b strings.Builder
+	last := 0
+	for _, loc := range preMarker.FindAllStringIndex(s, -1) {
+		b.WriteString(scrubPrivateUse(html.UnescapeString(s[last:loc[0]])))
+		b.WriteString(s[loc[0]:loc[1]])
+		last = loc[1]
+	}
+	b.WriteString(scrubPrivateUse(html.UnescapeString(s[last:])))
+	return b.String()
 }
 
 var markerRestorer = strings.NewReplacer(
@@ -225,10 +261,28 @@ func protectPre(raw string) string {
 	})
 }
 
-// foldText decodes entities, collapses whitespace and restores what protectPre
-// marked.
+// foldText collapses the whitespace of decoded text and restores what
+// protectPre and the tag markers marked.
 func foldText(s string) string {
-	return preRestorer.Replace(markerRestorer.Replace(strings.Join(strings.Fields(html.UnescapeString(s)), " ")))
+	return preRestorer.Replace(markerRestorer.Replace(strings.Join(strings.Fields(s), " ")))
+}
+
+// replaceTags joins the decoded text of raw, in which the matched tags at locs
+// are replaced as markup, or kept as text where markup says so.
+func replaceTags(raw string, locs [][]int, markup func(i int) bool) string {
+	var b strings.Builder
+	last := 0
+	for i, loc := range locs {
+		b.WriteString(decodeText(raw[last:loc[0]]))
+		if tag := raw[loc[0]:loc[1]]; markup(i) {
+			b.WriteString(htmlTagReplacement(tag))
+		} else {
+			b.WriteString(decodeText(tag))
+		}
+		last = loc[1]
+	}
+	b.WriteString(decodeText(raw[last:]))
+	return foldText(b.String())
 }
 
 // NormalizeHTML reduces a stem or a choice, from a QTI package or from Canvas,
@@ -239,7 +293,8 @@ func foldText(s string) string {
 // non-breaking spaces and newlines, collapses to single spaces, except inside
 // <pre>, where line breaks and indentation are kept.
 func NormalizeHTML(raw string) string {
-	return foldText(htmlTagPattern.ReplaceAllStringFunc(protectPre(scrubPrivateUse(raw)), htmlTagReplacement))
+	raw = protectPre(scrubPrivateUse(raw))
+	return replaceTags(raw, htmlTagPattern.FindAllStringIndex(raw, -1), func(int) bool { return true })
 }
 
 // voidTags have no closing tag.
@@ -261,9 +316,10 @@ func NormalizePackageHTML(raw string) string {
 			markup[i] = true
 			continue
 		}
-		name := strings.ToLower(htmlTagPattern.FindStringSubmatch(tag)[1])
+		name := tagName(raw, loc)
+		_, selfClosing := parseAttributes(tag)
 		switch {
-		case voidTags[name] || strings.HasSuffix(tag, "/>"):
+		case voidTags[name] || selfClosing:
 			markup[i] = true
 		case strings.HasPrefix(tag, "</"):
 			for k := len(open) - 1; k >= 0; k-- {
@@ -277,20 +333,7 @@ func NormalizePackageHTML(raw string) string {
 			open = append(open, i)
 		}
 	}
-	var b strings.Builder
-	last := 0
-	for i, loc := range locs {
-		b.WriteString(raw[last:loc[0]])
-		tag := raw[loc[0]:loc[1]]
-		if markup[i] {
-			b.WriteString(htmlTagReplacement(tag))
-		} else {
-			b.WriteString(tag)
-		}
-		last = loc[1]
-	}
-	b.WriteString(raw[last:])
-	return foldText(b.String())
+	return replaceTags(raw, locs, func(i int) bool { return markup[i] })
 }
 
 func tagName(raw string, loc []int) string {
