@@ -50,6 +50,9 @@ func TestNormalizeHTML_Table(t *testing.T) {
 		{name: "a closing bracket inside the alt differs from one after the image", in: `<img src=a alt="a⟧">`, want: "⟦image: a⟦⟧⟧"},
 		{name: "a closing bracket after the image", in: `<img src=a alt="a">⟧`, want: "⟦image: a⟧⟦⟧"},
 		{name: "a raw private-use character is not a marker", in: "x\ue003y", want: "x[U+E003]y"},
+		{name: "raw marker characters are not markers", in: "a\ue000b\ue001c\ue002d", want: "a[U+E000]b[U+E001]c[U+E002]d"},
+		{name: "upper-case attribute names", in: `<IMG SRC="x" ALT="Pipe">`, want: "⟦image: Pipe⟧"},
+		{name: "entities decode inside a tag kept as text", in: `<string a="&lt;"> <img alt="&lt;">`, want: `<string a="<"> <img alt="<">`},
 		{name: "private-use references are not markers, in any spelling", in: "&#57347; &#xe003; &#X00E003 &#0000057347;z &#57344;", want: "[U+E003] [U+E003] [U+E003] [U+E003]z [U+E000]"},
 		{name: "other numeric references still decode", in: "&#65;&#x42;&#57354;&#xFFFFFFFFFF;", want: "AB\ue00a\ufffd"},
 		{name: "alt entity for a non-breaking space equals the literal one", in: "<img src=a alt=\"a&nbsp;b\">|<img src=b alt=\"a\u00a0b\">", want: "⟦image: a b⟧|⟦image: a b⟧"},
@@ -141,6 +144,8 @@ func TestNormalizePackageHTML_Table(t *testing.T) {
 		{name: "an unquoted address ending in a slash does not close its tag", in: `<a href=http://x.example/>link</a>`, want: "link", live: `<a href="http://x.example/">link</a>`},
 		{name: "a self-closed tag needs no closing tag", in: `a<span class="x"/>b`, want: "ab"},
 		{name: "private-use characters and references are not markers", in: "x\ue003y &#57347;", want: "x[U+E003]y [U+E003]"},
+		{name: "raw marker characters are not markers", in: "a\ue000b\ue001c\ue002d", want: "a[U+E000]b[U+E001]c[U+E002]d"},
+		{name: "entities decode inside an unclosed tag kept as text", in: `Use <p title="&lt;"> here`, want: `Use <p title="<"> here`},
 		{name: "a private-use reference in pre", in: "<pre>a &#57344;\n b</pre>", want: "a [U+E000]\n b", live: "<pre>a &#xE000;\n b</pre>"},
 		{name: "case-insensitive pairing", in: "<B>x</b>", want: "x"},
 	} {
