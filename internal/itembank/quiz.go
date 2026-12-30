@@ -113,7 +113,10 @@ type QuizBuildError struct {
 	// NotConfigured lists banks whose group was added but whose random
 	// selection was not confirmed.
 	NotConfigured []string
-	Err           error
+	// MayBeAdded lists banks whose "Add this bank to quiz" click may have been
+	// sent but whose result could not be read, so the group may or may not exist.
+	MayBeAdded []string
+	Err        error
 }
 
 // Error implements error.
@@ -128,7 +131,11 @@ func (e *QuizBuildError) Error() string {
 	if e.QuizURL != "" {
 		where = e.QuizURL
 	}
-	return fmt.Sprintf("%v (the unpublished quiz %q may exist (%s); banks added and configured: %s; banks added, not configured: %s; nothing was deleted)", e.Err, e.Title, where, list(e.Added), list(e.NotConfigured))
+	maybe := ""
+	if len(e.MayBeAdded) > 0 {
+		maybe = "; banks that may have been added (the click may have been sent, its result could not be read): " + list(e.MayBeAdded)
+	}
+	return fmt.Sprintf("%v (the unpublished quiz %q may exist (%s); banks added and configured: %s; banks added, not configured: %s%s; nothing was deleted)", e.Err, e.Title, where, list(e.Added), list(e.NotConfigured), maybe)
 }
 
 // Unwrap returns the failure.
@@ -285,7 +292,16 @@ type quizBuild struct {
 	built         bool
 	added         []string
 	notConfigured []string
+	// pending is the bank whose add step is running.
+	pending string
 }
+
+// beforeClick marks the failure of a step that never sent its click to Canvas
+// (the button was not enabled or not found), so nothing was changed by it.
+type beforeClick struct{ err error }
+
+func (e beforeClick) Error() string { return e.err.Error() }
+func (e beforeClick) Unwrap() error { return e.err }
 
 // report wraps a failure with where the quiz is and which banks it has, from
 // the moment the quiz may exist.
@@ -293,7 +309,11 @@ func (b *quizBuild) report(err error) error {
 	if err == nil || !b.mayExist {
 		return err
 	}
-	return &QuizBuildError{Title: b.title, QuizURL: b.url, Added: b.added, NotConfigured: b.notConfigured, Err: err}
+	var mayBeAdded []string
+	if b.pending != "" && !errors.As(err, new(beforeClick)) {
+		mayBeAdded = []string{b.pending}
+	}
+	return &QuizBuildError{Title: b.title, QuizURL: b.url, Added: b.added, NotConfigured: b.notConfigured, MayBeAdded: mayBeAdded, Err: err}
 }
 
 // onStep tracks what a step has done to the quiz. It runs before and after
@@ -304,13 +324,20 @@ func (b *quizBuild) onStep(label string, done bool) {
 		b.mayExist = true
 	case done && label == buildQuizStep:
 		b.built = true
-	case done && strings.HasPrefix(label, addBankStep):
-		// Recorded at once: from here on the bank may be in the quiz, even when
-		// a later step (closing the picker, its group appearing) fails.
+	case strings.HasPrefix(label, addBankStep):
 		name, err := strconv.Unquote(strings.TrimSpace(strings.TrimPrefix(label, addBankStep)))
 		if err != nil {
 			name = label
 		}
+		if !done {
+			// A failure in this step is reported as "may have been added" (see
+			// report) unless the click was never sent.
+			b.pending = name
+			return
+		}
+		// Recorded at once: from here on the bank may be in the quiz, even when
+		// a later step (closing the picker, its group appearing) fails.
+		b.pending = ""
 		b.notConfigured = append(b.notConfigured, name)
 	}
 }
@@ -562,14 +589,29 @@ func (c ChromedpImporter) bankGroupSteps(run chromedpRun, idx int, draw QuizDraw
 		// for the button to be enabled, then click the same element.
 		{addBankStep + bank, func(ctx context.Context) error {
 			if err := runResilient(ctx, run, chromedp.WaitEnabled(chromedp.CSS(addBankButtonSelector))); err != nil {
-				return err
+				return beforeClick{err}
 			}
-			ok, err := c.evaluateBool(ctx, run, clickSelectorJS(addBankButtonSelector))
+			if err := ctx.Err(); err != nil {
+				return beforeClick{err}
+			}
+			// The click is evaluated exactly once, with no retry after a
+			// navigation teardown (unlike evaluateBool): a first click that was
+			// sent must not be repeated, or its result misread as "not found". The
+			// page should not navigate here, so any error, a teardown included,
+			// leaves the outcome unknown (see quizBuild.report). Only a button
+			// that is not there proves nothing was clicked.
+			var ok bool
+			var err error
+			if c.evalBool != nil {
+				ok, err = c.evalBool(ctx, clickSelectorJS(addBankButtonSelector))
+			} else {
+				err = run(ctx, evaluateInto(clickSelectorJS(addBankButtonSelector), &ok))
+			}
 			if err != nil {
 				return err
 			}
 			if !ok {
-				return errors.New(`"Add this bank to quiz" button not found`)
+				return beforeClick{errors.New(`"Add this bank to quiz" button not found`)}
 			}
 			return nil
 		}},

@@ -92,6 +92,8 @@ func TestQuizBuildError_Error(t *testing.T) {
 			want: []string{"not found in picker", `"Practice" may exist`, "assignments/3", "added and configured: Alpha", "added, not configured: Beta", "nothing was deleted"}},
 		{name: "URL unknown, nothing added", err: &itembank.QuizBuildError{Title: "T", Err: cause},
 			want: []string{"URL unknown", "added and configured: none", "added, not configured: none"}},
+		{name: "a bank that may have been added is listed apart", err: &itembank.QuizBuildError{Title: "T", Added: []string{"Alpha"}, MayBeAdded: []string{"Beta"}, Err: cause},
+			want: []string{"added and configured: Alpha", "added, not configured: none", "may have been added (the click may have been sent, its result could not be read): Beta"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

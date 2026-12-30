@@ -355,6 +355,11 @@ func (c ChromedpImporter) VerifyBank(ctx context.Context, req *VerifyRequest) (r
 	if err != nil {
 		return VerifyResult{}, err
 	}
+	// Reading the package can use up the whole limit: say so while the step is
+	// still the one that ran out of time, not the browser step set below.
+	if deadlinePassed(ctx) {
+		return VerifyResult{}, context.DeadlineExceeded
+	}
 	if len(pkg.Questions) == 0 {
 		return VerifyResult{}, fmt.Errorf("package %q contains no questions", req.Package)
 	}

@@ -3,12 +3,14 @@
 package itembank
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/chromedp/chromedp"
 )
@@ -35,6 +37,17 @@ type quizHarness struct {
 	locationErr error
 	// failOn fails (false, nil) the hook call whose JS contains this text.
 	failOn string
+	// errOn fails (with an error) the hook call whose JS contains this text.
+	errOn string
+	// errNth, when positive, fails only the nth hook call matching errOn.
+	errNth int
+	// errMsg is the error errOn returns (default "result unreadable").
+	errMsg  string
+	errSeen int
+	// cancelAt cancels the run's context, through cancel, when a run call is
+	// made while this step is current.
+	cancelAt string
+	cancel   context.CancelFunc
 }
 
 func (h *quizHarness) importer() ChromedpImporter { //nolint:gocyclo // one mock standing in for the whole browser
@@ -44,6 +57,9 @@ func (h *quizHarness) importer() ChromedpImporter { //nolint:gocyclo // one mock
 		run: func(ctx context.Context, actions ...chromedp.Action[chromedp.Void]) error {
 			if isFocusCall(actions) {
 				return nil
+			}
+			if h.cancelAt != "" && stepOf(ctx) == h.cancelAt {
+				h.cancel()
 			}
 			if h.failStep != "" && stepOf(ctx) == h.failStep {
 				return errors.New("browser failed")
@@ -70,6 +86,12 @@ func (h *quizHarness) importer() ChromedpImporter { //nolint:gocyclo // one mock
 		quizExists: func(context.Context, string) (bool, error) { return false, nil },
 		evalBool: func(_ context.Context, js string) (bool, error) {
 			h.js = append(h.js, js)
+			if h.errOn != "" && strings.Contains(js, h.errOn) {
+				h.errSeen++
+				if h.errNth == 0 || h.errSeen == h.errNth {
+					return false, errors.New(cmp.Or(h.errMsg, "result unreadable"))
+				}
+			}
 			if h.failOn != "" && strings.Contains(js, h.failOn) {
 				return false, nil
 			}
@@ -126,6 +148,11 @@ func TestChromedpImporterCreateQuiz_Table(t *testing.T) { //nolint:gocyclo // ta
 		sourceOf    map[int]string
 		failAt      int
 		failOn      string
+		errOn       string
+		errNth      int
+		errMsg      string
+		cancelAt    string
+		wantMayBe   []string
 		wantErr     string
 		wantAdded   []string
 		wantNotConf []string
@@ -159,12 +186,28 @@ func TestChromedpImporterCreateQuiz_Table(t *testing.T) { //nolint:gocyclo // ta
 			failStep: "wait for Item Bank action", locationErr: errors.New("location unavailable"), wantErr: "URL unknown", wantURLInEr: true, wantURL: "-"},
 		{name: "Build control missing: the quiz may exist already", draws: []QuizDraw{alpha}, sourceOf: sources("Alpha Bank"),
 			failOn: "build", wantErr: "may exist", wantURLInEr: true, wantURL: "-"},
+		{name: "the Add click was sent but its result cannot be read: the bank may be in the quiz", draws: []QuizDraw{alpha, beta}, sourceOf: sources("Alpha Bank", "Beta Bank"),
+			errOn: "sdk-add-bank-to-quiz-button", wantErr: "result unreadable", wantMayBe: []string{"Alpha Bank"}, wantURLInEr: true},
+		{name: "the Add button never became enabled: the bank is not listed", draws: []QuizDraw{alpha, beta}, sourceOf: sources("Alpha Bank", "Beta Bank"),
+			failStep: `add Item Bank to quiz "Alpha Bank"`, wantErr: "browser failed", wantURLInEr: true},
+		{name: "the Add button was not found: the bank is not listed", draws: []QuizDraw{alpha, beta}, sourceOf: sources("Alpha Bank", "Beta Bank"),
+			failOn: "sdk-add-bank-to-quiz-button", wantErr: "button not found", wantURLInEr: true},
+		{name: "a second bank's Add button never became enabled: the first stays configured", draws: []QuizDraw{alpha, beta}, sourceOf: sources("Alpha Bank", "Beta Bank"),
+			failStep: `add Item Bank to quiz "Beta Bank"`, wantErr: "browser failed", wantAdded: []string{"Alpha Bank"}, wantURLInEr: true},
+		{name: "a second bank's Add click result unreadable: the first is configured, the second may be added", draws: []QuizDraw{alpha, beta}, sourceOf: sources("Alpha Bank", "Beta Bank"),
+			errOn: "sdk-add-bank-to-quiz-button", errNth: 2, wantErr: "result unreadable", wantAdded: []string{"Alpha Bank"}, wantMayBe: []string{"Beta Bank"}, wantURLInEr: true},
+		{name: "the page was torn down during the Add click: unknown, so the bank may be added", draws: []QuizDraw{alpha}, sourceOf: sources("Alpha Bank"),
+			errOn: "sdk-add-bank-to-quiz-button", errMsg: "Cannot find context with specified id", wantErr: "specified id", wantMayBe: []string{"Alpha Bank"}, wantURLInEr: true},
+		{name: "the run was cancelled before the Add click: the click was never sent", draws: []QuizDraw{alpha}, sourceOf: sources("Alpha Bank"),
+			cancelAt: `add Item Bank to quiz "Alpha Bank"`, wantErr: "context canceled", wantURLInEr: true},
 		{name: "invalid request is not sent to the browser", draws: []QuizDraw{alpha, alpha}, wantErr: "more than once", wantCalls: 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			h := &quizHarness{failStep: tt.failStep, failAt: tt.failAt, failOn: tt.failOn, locationErr: tt.locationErr, sourceOf: tt.sourceOf, draws: tt.draws}
-			result, err := h.importer().CreateQuiz(t.Context(), multiReq(tt.draws...))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			h := &quizHarness{cancelAt: tt.cancelAt, cancel: cancel, errNth: tt.errNth, errMsg: tt.errMsg, failStep: tt.failStep, failAt: tt.failAt, failOn: tt.failOn, errOn: tt.errOn, locationErr: tt.locationErr, sourceOf: tt.sourceOf, draws: tt.draws}
+			result, err := h.importer().CreateQuiz(ctx, multiReq(tt.draws...))
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Fatalf("CreateQuiz() error = %v", err)
@@ -192,8 +235,8 @@ func TestChromedpImporterCreateQuiz_Table(t *testing.T) { //nolint:gocyclo // ta
 				if tt.wantURL == "-" {
 					wantURL = ""
 				}
-				if build.QuizURL != wantURL || !slices.Equal(build.Added, tt.wantAdded) || !slices.Equal(build.NotConfigured, tt.wantNotConf) {
-					t.Fatalf("QuizBuildError = %+v, want URL %q, configured %v, not configured %v", build, wantURL, tt.wantAdded, tt.wantNotConf)
+				if build.QuizURL != wantURL || !slices.Equal(build.Added, tt.wantAdded) || !slices.Equal(build.NotConfigured, tt.wantNotConf) || !slices.Equal(build.MayBeAdded, tt.wantMayBe) {
+					t.Fatalf("QuizBuildError = %+v, want URL %q, configured %v, not configured %v, may be added %v", build, wantURL, tt.wantAdded, tt.wantNotConf, tt.wantMayBe)
 				}
 				if !strings.Contains(err.Error(), "nothing was deleted") {
 					t.Fatalf("error %q does not say that nothing was deleted", err)
@@ -420,4 +463,40 @@ func TestClickStep(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestChromedpImporterBankGroupSteps_AddClickIsSentOnce proves the "add bank"
+// click is evaluated once, with no retry after a navigation teardown: a first
+// click that was sent must not be repeated, so its outcome is unknown and the
+// bank is reported as one that may have been added.
+func TestChromedpImporterBankGroupSteps_AddClickIsSentOnce(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		c := ChromedpImporter{run: func(context.Context, ...chromedp.Action[chromedp.Void]) error {
+			calls++
+			if calls == 2 { // call 1 waits for the button, call 2 is the click
+				return errors.New("Inspected target navigated or closed")
+			}
+			return nil
+		}}
+		var add []quizStep
+		for _, step := range c.bankGroupSteps(c.run, 0, QuizDraw{"Alpha Bank", 3}) {
+			if strings.HasPrefix(step.label, addBankStep) {
+				add = append(add, step)
+			}
+		}
+		if len(add) != 1 {
+			t.Fatalf("add-bank steps = %d, want 1", len(add))
+		}
+		build := &quizBuild{mayExist: true}
+		err := build.report(runQuizSteps(t.Context(), add, build.onStep))
+		var buildErr *QuizBuildError
+		if !errors.As(err, &buildErr) {
+			t.Fatalf("error = %v, want a *QuizBuildError", err)
+		}
+		if calls != 2 || !slices.Equal(buildErr.MayBeAdded, []string{"Alpha Bank"}) {
+			t.Fatalf("run calls = %d, MayBeAdded = %v; want 2 calls (no retry) and [Alpha Bank]", calls, buildErr.MayBeAdded)
+		}
+	})
 }

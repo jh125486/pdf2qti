@@ -169,7 +169,7 @@ func (c *ImportBankCmd) Run(ctx context.Context, _ *CLI) error { //nolint:gocycl
 	quizRequest.BankURL = result.BankURL
 	quizRequest.BankID = result.BankID
 	quizRequest.BankName = result.BankName
-	if quizRequest.Timeout, err = budget.remaining("the random quiz creation", "the Item Bank was imported at "+result.BankURL+" and is complete; the quiz may exist partly, so check it in Canvas before retrying"); err != nil {
+	if quizRequest.Timeout, err = budget.remaining("the random quiz creation", "the Item Bank was imported at "+result.BankURL+" and the random quiz was NOT created (with --no-verify the bank was not compared with the package); do not run import-bank again; run verify-bank to compare the bank and create-quiz to create the quiz"); err != nil {
 		return err
 	}
 	quiz, err := creator.CreateRandomQuiz(ctx, quizRequest)

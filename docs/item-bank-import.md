@@ -263,10 +263,32 @@ clicking the page's numbered pagination buttons (the button whose last text
 line is the page number), which makes the page fetch `page=2`, `page=3`, ....
 
 Stems and choices are normalized before comparing: real HTML tags are stripped
-first (`<code>` becomes backticks, `<br>` a newline, `p`/`div`/`span`/`pre`
-vanish) and entities are decoded afterwards. The order matters: Canvas is known
-to drop tag-like text such as `<stdio.h>` on import, and decoding first would
-turn `&lt;stdio.h&gt;` into a "tag" that stripping then deletes, hiding the loss.
-Tag-like text that is not a known HTML tag stays in the normalized text.
+first (`<code>` becomes backticks, `<br>` a newline, block tags such as
+`p`/`div`/`pre`/`li` a space, inline tags such as `span`/`b`/`em` vanish) and
+entities are decoded afterwards. The order matters: Canvas is known to drop
+tag-like text such as `<stdio.h>` on import, and decoding first would turn
+`&lt;stdio.h&gt;` into a "tag" that stripping then deletes, hiding the loss.
+
+Two tags stay visible so that a changed meaning is not hidden. `<sup>` and
+`<sub>` appear as `⟦sup⟧...⟦/sup⟧` and `⟦sub⟧...⟦/sub⟧`, so `2<sup>10</sup>`
+differs from `210` and from the escaped text `&lt;sup&gt;10&lt;/sup&gt;`. An
+`<img>` with a `src` becomes `⟦image: alt⟧` (`⟦image⟧` without alt text), so a
+rewritten `src` is no difference but a dropped image or a changed alt text is.
+The markers are private-use characters during the comparison, and any such
+character in a stem (raw or as a numeric reference) is replaced by its code
+point, such as `[U+E003]`, so no text can equal a marker. A literal `⟦` or `⟧`
+in a stem is escaped as `⟦⟦` or `⟦⟧`, so the visible form cannot be forged
+either.
+
+Attributes are read by HTML's rules, so a quoted value may contain `<` and `>`
+(`alt="1 << 2"`) and the first of two equal attributes counts; a tag with a
+stray quote
+(`<b it's>`) is not recognized as a tag. Tag-like text that is not a known
+HTML tag stays in the normalized text, and so does a known tag in the package
+that is never closed, such as `goto <label>`. This holds for `<p>` and `<li>`
+too: package tags must be closed, and an unclosed one is treated as text and
+reported as a difference, on purpose, because it may be prose that Canvas
+dropped (`use the <p> tag`).
+
 Whitespace collapses to single spaces, except inside `<pre>`, where line breaks
 and indentation are compared too.

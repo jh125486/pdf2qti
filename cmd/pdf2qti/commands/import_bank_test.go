@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jh125486/pdf2qti/internal/itembank"
@@ -52,6 +53,8 @@ func writeCustomZIP(t *testing.T, path string, entries map[string]string) {
 }
 
 type fakeItemBankImporter struct {
+	// delay is how long Import takes (fake time, inside a synctest bubble).
+	delay  time.Duration
 	err    error
 	got    *itembank.Request
 	result itembank.Result
@@ -59,6 +62,7 @@ type fakeItemBankImporter struct {
 
 func (f *fakeItemBankImporter) Import(_ context.Context, req *itembank.Request) (itembank.Result, error) {
 	f.got = req
+	time.Sleep(f.delay)
 	if f.result.BankURL == "" {
 		f.result.BankURL = "https://canvas/banks/1"
 	}
@@ -377,16 +381,26 @@ func TestInspectQTIPackage_Table(t *testing.T) {
 	}
 }
 
+// timeoutCase is one case of TestImportBankCmdRun_Timeout.
+type timeoutCase struct {
+	name        string
+	timeout     time.Duration
+	quizCount   int
+	dryRun      bool
+	wantErr     string
+	wantLimited bool
+	// importDelay makes the import use this much of the limit; the case
+	// then runs in fake time.
+	importDelay time.Duration
+	// wantAll lists texts the error must all contain.
+	wantAll []string
+}
+
 func TestImportBankCmdRun_Timeout(t *testing.T) {
 	t.Parallel()
-	for _, tt := range []struct {
-		name        string
-		timeout     time.Duration
-		quizCount   int
-		dryRun      bool
-		wantErr     string
-		wantLimited bool
-	}{
+	for _, tt := range []timeoutCase{
+		{name: "the limit is used up by the import: the quiz was not created, the bank is there", timeout: time.Minute, quizCount: 2, importDelay: time.Hour,
+			wantErr: "waiting to start the random quiz creation", wantAll: []string{"imported at https://canvas/banks/1", "random quiz was NOT created", "do not run import-bank again", "create-quiz"}},
 		{name: "no limit keeps the automatic budget"},
 		{name: "limit reaches the importer", timeout: time.Hour, wantLimited: true},
 		{name: "limit reaches the quiz phases too", timeout: time.Hour, quizCount: 2, wantLimited: true},
@@ -396,41 +410,61 @@ func TestImportBankCmdRun_Timeout(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			path := filepath.Join(t.TempDir(), "quiz.zip")
-			writeQTIPackage(t, path, "Bank", 3, "imsmanifest.xml")
-			fake := &fakeItemBankImporter{result: itembank.Result{BankURL: "https://canvas/banks/1", BankID: "1", BankName: "Bank", QuestionCount: 3}}
-			quiz := &fakeRandomQuizCreator{}
-			cmd := &ImportBankCmd{
-				CourseID: "7", BankName: "Bank", Package: path, BaseURL: "https://canvas.example.edu",
-				BrowserURL: "http://127.0.0.1:9222", OnExisting: "append", CreateRandomQuiz: tt.quizCount,
-				Timeout: tt.timeout, DryRun: tt.dryRun, importer: fake, quizCreator: quiz,
-			}
-			err := cmd.Run(t.Context(), &CLI{})
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("Run() error = %v, want %q", err, tt.wantErr)
-				}
-				if fake.got != nil {
-					t.Fatal("Import() ran despite an invalid or expired --timeout")
-				}
+			if tt.importDelay > 0 {
+				synctest.Test(t, func(t *testing.T) { runTimeoutCase(t, &tt) })
 				return
 			}
-			if err != nil {
-				t.Fatalf("Run() error = %v", err)
-			}
-			requests := []time.Duration{fake.got.Timeout}
-			if tt.quizCount > 0 {
-				requests = append(requests, quiz.preflightGot.Timeout, quiz.got.Timeout)
-			}
-			for i, got := range requests {
-				if tt.wantLimited && (got <= 0 || got > tt.timeout) {
-					t.Errorf("request %d Timeout = %v, want within (0, %v]", i, got, tt.timeout)
-				}
-				if !tt.wantLimited && got != 0 {
-					t.Errorf("request %d Timeout = %v, want 0", i, got)
-				}
-			}
+			runTimeoutCase(t, &tt)
 		})
+	}
+}
+
+func runTimeoutCase(t *testing.T, tt *timeoutCase) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "quiz.zip")
+	writeQTIPackage(t, path, "Bank", 3, "imsmanifest.xml")
+	fake := &fakeItemBankImporter{delay: tt.importDelay, result: itembank.Result{BankURL: "https://canvas/banks/1", BankID: "1", BankName: "Bank", QuestionCount: 3}}
+	quiz := &fakeRandomQuizCreator{}
+	cmd := &ImportBankCmd{
+		CourseID: "7", BankName: "Bank", Package: path, BaseURL: "https://canvas.example.edu",
+		BrowserURL: "http://127.0.0.1:9222", OnExisting: "append", CreateRandomQuiz: tt.quizCount,
+		Timeout: tt.timeout, DryRun: tt.dryRun, importer: fake, quizCreator: quiz,
+	}
+	err := cmd.Run(t.Context(), &CLI{})
+	if tt.wantErr != "" {
+		if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+			t.Fatalf("Run() error = %v, want %q", err, tt.wantErr)
+		}
+		for _, want := range tt.wantAll {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("Run() error = %v, missing %q", err, want)
+			}
+		}
+		if fake.got != nil && tt.importDelay == 0 {
+			t.Fatal("Import() ran despite an invalid or expired --timeout")
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	requests := []time.Duration{fake.got.Timeout}
+	if tt.quizCount > 0 {
+		requests = append(requests, quiz.preflightGot.Timeout, quiz.got.Timeout)
+	}
+	checkRequestLimits(t, requests, tt.timeout, tt.wantLimited)
+}
+
+// checkRequestLimits checks the Timeout each browser phase was given.
+func checkRequestLimits(t *testing.T, requests []time.Duration, timeout time.Duration, wantLimited bool) {
+	t.Helper()
+	for i, got := range requests {
+		if wantLimited && (got <= 0 || got > timeout) {
+			t.Errorf("request %d Timeout = %v, want within (0, %v]", i, got, timeout)
+		}
+		if !wantLimited && got != 0 {
+			t.Errorf("request %d Timeout = %v, want 0", i, got)
+		}
 	}
 }
 
